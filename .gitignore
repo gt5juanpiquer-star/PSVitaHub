@@ -1,0 +1,25 @@
+# Build outputs
+build/
+cmake-build-*/
+*.vpk
+*.vpk.out
+*.self
+*.velf
+*.elf
+*.o
+*.a
+*.sfo
+
+# Caches & runtime data
+cache/
+catalogs/
+*.zrifidx
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.tmp
