@@ -28,5 +28,6 @@ DaemonHttpStream* daemon_http_open(const char* url,
                                    uint64_t* outContentLen,
                                    uint64_t* outTotalLen);
 
+const char* daemon_http_validator(const DaemonHttpStream* s);
 int daemon_http_read(DaemonHttpStream* s, void* buf, size_t len);
 void daemon_http_close(DaemonHttpStream* s);

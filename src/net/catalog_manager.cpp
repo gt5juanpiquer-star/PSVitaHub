@@ -1,5 +1,6 @@
 #include "net/catalog_manager.hpp"
 #include "common/logger.hpp"
+#include "common/vita_file_replace.hpp"
 #include "system/boot_log.hpp"
 #include "system/i18n.hpp"
 
@@ -412,8 +413,7 @@ void CatalogManager::startAsyncSync(bool forceRefresh) {
 void CatalogManager::shutdown() {
     stopRequested_ = true;
     if (threadId_ >= 0) {
-        SceUInt timeout = 2000000;
-        sceKernelWaitThreadEnd(threadId_, nullptr, &timeout);
+        sceKernelWaitThreadEnd(threadId_, nullptr, nullptr);
         sceKernelDeleteThread(threadId_);
         threadId_ = -1;
     }
@@ -433,6 +433,20 @@ bool CatalogManager::downloadFileToDiskConditional(const std::string& url,
                                                    FeedSyncMeta& inOutMeta,
                                                    bool& outChanged) {
     outChanged = false;
+    while (!stopRequested_.load()) {
+        if (gameHubOpen_.load()) {
+            sceKernelDelayThread(50 * 1000);
+            continue;
+        }
+        bool yielded = false;
+        const bool ok = downloadFileAttempt(url, destPath, inOutMeta, outChanged, yielded);
+        if (!yielded) return ok;
+    }
+    return false;
+}
+
+bool CatalogManager::downloadFileAttempt(const std::string& url, const std::string& destPath,
+                                        FeedSyncMeta& inOutMeta, bool& outChanged, bool& yielded) {
     const bool haveLocal = fileExistsNonEmpty(destPath);
     const std::string tmpPath = destPath + ".part";
     sceIoRemove(tmpPath.c_str());
@@ -490,8 +504,16 @@ bool CatalogManager::downloadFileToDiskConditional(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 45L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, this);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+        +[](void* flag, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+            const auto* self = static_cast<const CatalogManager*>(flag);
+            return self->stopRequested_.load() || self->gameHubOpen_.load();
+        });
+    curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteFileCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, hdrCb);
@@ -505,7 +527,13 @@ bool CatalogManager::downloadFileToDiskConditional(const std::string& url,
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
     if (reqHeaders) curl_slist_free_all(reqHeaders);
     curl_easy_cleanup(curl);
-    sceIoClose(fd);
+    const int closeResult = sceIoClose(fd);
+
+    if (res == CURLE_ABORTED_BY_CALLBACK && !stopRequested_.load()) {
+        sceIoRemove(tmpPath.c_str());
+        yielded = true;
+        return false;
+    }
 
     if (res == CURLE_OK && httpCode == 304 && haveLocal) {
         sceIoRemove(tmpPath.c_str());
@@ -516,7 +544,7 @@ bool CatalogManager::downloadFileToDiskConditional(const std::string& url,
         return true;
     }
 
-    if (res != CURLE_OK || !sink.ok || httpCode != 200) {
+    if (res != CURLE_OK || !sink.ok || closeResult < 0 || httpCode != 200) {
         BootLog::logf("Catalog download failed (%s): curl=%d http=%ld", url.c_str(), static_cast<int>(res), httpCode);
         sceIoRemove(tmpPath.c_str());
         return false;
@@ -527,8 +555,8 @@ bool CatalogManager::downloadFileToDiskConditional(const std::string& url,
     const std::string newSha = sha256Hex(digest);
     outChanged = (!haveLocal || newSha != inOutMeta.sha256);
 
-    sceIoRemove(destPath.c_str());
-    if (sceIoRename(tmpPath.c_str(), destPath.c_str()) < 0) {
+    if (!replaceVitaFile(tmpPath, destPath)) {
+        outChanged = false;
         sceIoRemove(tmpPath.c_str());
         return false;
     }
@@ -1563,13 +1591,13 @@ void CatalogManager::appendLegalHomebrewRoms(std::vector<CatalogEntry>& out) {
 
     // Legal Homebrew & Public Domain ROMs (auto-routed to ux0:data/ROMs/<SYSTEM>/ or ux0:pspemu/)
     addRom("rom-gba-celeste-classic", "Celeste Classic (GBA Homebrew)", "Maddy Thorson / JeffRuLz",
-           "GBA", "ux0:data/ROMs/GBA/", 262144,
-           "https://github.com/JeffRuLz/Celeste-Classic-GBA/releases/download/v1.0/celeste.gba",
+           "GBA", "ux0:data/ROMs/GBA/", 5418424,
+           "https://github.com/JeffRuLz/Celeste-Classic-GBA/releases/download/v1.2/Celeste.Classic.v1.2.Homebrew.gba",
            "Port homebrew gratuito y legal de Celeste Classic para Game Boy Advance. Se guarda en ux0:data/ROMs/GBA/.",
            "Free legal homebrew port of Celeste Classic for Game Boy Advance. Saved to ux0:data/ROMs/GBA/.");
     addRom("rom-gba-apoc", "Apotris (GBA Homebrew)", "akouzoukos",
            "GBA", "ux0:data/ROMs/GBA/", 524288,
-           "https://github.com/akouzoukos/apotris/releases/latest/download/Apotris-v4.0.2GBA.zip",
+           "https://apotrisstorage.blob.core.windows.net/binaries/Apotris-v4.2.0GBA.zip",
            "Uno de los mejores puzles homebrew para GBA con 60 FPS y modos modernos. Se guarda en ux0:data/ROMs/GBA/.",
            "Acclaimed modern 60 FPS GBA homebrew puzzle game. Saved to ux0:data/ROMs/GBA/.");
     addRom("rom-gba-goodboy-demo", "Goodboy Galaxy Demo (GBA Homebrew)", "Rik Nicol & Jeremy Clarke",
@@ -2217,56 +2245,103 @@ std::vector<CatalogEntry> CatalogManager::getRowVitaFeatured(size_t maxItems) co
     return res;
 }
 
-std::vector<CatalogEntry> CatalogManager::getRowPortsAndHomebrew(size_t maxItems) const {
+namespace {
+
+class CatalogSelection {
+public:
+    CatalogSelection(size_t limit, size_t catalogSize, CatalogPage* page)
+        : limit_(limit), page_(page) {
+        if (page_) matches_.reserve(catalogSize);
+        else result_.reserve(std::min(limit, catalogSize));
+    }
+
+    bool add(const CatalogEntry& entry) {
+        if (page_) {
+            const auto& source = page_->sourceName;
+            if (!source.empty() && source != "all" && entry.sourceName != source &&
+                std::none_of(entry.variants.begin(), entry.variants.end(),
+                             [&](const auto& variant) { return variant.sourceName == source; })) return false;
+            matches_.push_back(&entry);
+            return false;
+        }
+        if (result_.size() < limit_) result_.push_back(entry);
+        return result_.size() >= limit_;
+    }
+
+    std::vector<CatalogEntry> finish() {
+        if (page_) {
+            page_->total = matches_.size();
+            if (page_->offset >= matches_.size() || limit_ == 0) return {};
+            const size_t count = std::min(limit_, matches_.size() - page_->offset);
+            if (page_->less) {
+                const auto less = [this](const CatalogEntry* a, const CatalogEntry* b) {
+                    if (page_->less(*a, *b)) return true;
+                    if (page_->less(*b, *a)) return false;
+                    return std::less<const CatalogEntry*>{}(a, b);
+                };
+                auto first = matches_.begin() + page_->offset;
+                if (first != matches_.begin()) {
+                    std::nth_element(matches_.begin(), first, matches_.end(), less);
+                }
+                std::partial_sort(first, first + count, matches_.end(), less);
+            }
+            result_.reserve(count);
+            for (size_t i = 0; i < count; ++i) result_.push_back(*matches_[page_->offset + i]);
+        }
+        return std::move(result_);
+    }
+
+private:
+    size_t limit_;
+    CatalogPage* page_;
+    std::vector<const CatalogEntry*> matches_;
+    std::vector<CatalogEntry> result_;
+};
+
+} // namespace
+
+std::vector<CatalogEntry> CatalogManager::getRowPortsAndHomebrew(size_t maxItems, CatalogPage* page) const {
     VitaLockGuard lock(mutex_);
-    std::vector<CatalogEntry> res;
-    res.reserve(std::min(maxItems, allItems_.size()));
+    CatalogSelection selection(maxItems, allItems_.size(), page);
     // Ports first, then general homebrew
     for (const auto& e : allItems_) {
         if (e.platform == PlatformKind::Port) {
-            res.push_back(e);
-            if (res.size() >= maxItems) return res;
+            if (selection.add(e)) return selection.finish();
         }
     }
     for (const auto& e : allItems_) {
         if (e.platform == PlatformKind::Homebrew) {
-            res.push_back(e);
-            if (res.size() >= maxItems) return res;
+            if (selection.add(e)) return selection.finish();
         }
     }
-    return res;
+    return selection.finish();
 }
 
-std::vector<CatalogEntry> CatalogManager::getRowUtilities(size_t maxItems) const {
+std::vector<CatalogEntry> CatalogManager::getRowUtilities(size_t maxItems, CatalogPage* page) const {
     VitaLockGuard lock(mutex_);
-    std::vector<CatalogEntry> res;
-    res.reserve(std::min(maxItems, allItems_.size()));
+    CatalogSelection selection(maxItems, allItems_.size(), page);
     for (const auto& e : allItems_) {
         if (e.platform == PlatformKind::Utility) {
-            res.push_back(e);
-            if (res.size() >= maxItems) break;
+            if (selection.add(e)) break;
         }
     }
-    return res;
+    return selection.finish();
 }
 
-std::vector<CatalogEntry> CatalogManager::getRowPlugins(size_t maxItems) const {
+std::vector<CatalogEntry> CatalogManager::getRowPlugins(size_t maxItems, CatalogPage* page) const {
     VitaLockGuard lock(mutex_);
-    std::vector<CatalogEntry> res;
-    res.reserve(std::min(maxItems, allItems_.size()));
+    CatalogSelection selection(maxItems, allItems_.size(), page);
     for (const auto& e : allItems_) {
         if (e.platform == PlatformKind::Plugin) {
-            res.push_back(e);
-            if (res.size() >= maxItems) break;
+            if (selection.add(e)) break;
         }
     }
-    return res;
+    return selection.finish();
 }
 
-std::vector<CatalogEntry> CatalogManager::getRowEmulators(size_t maxItems) const {
+std::vector<CatalogEntry> CatalogManager::getRowEmulators(size_t maxItems, CatalogPage* page) const {
     VitaLockGuard lock(mutex_);
-    std::vector<CatalogEntry> res;
-    res.reserve(std::min(maxItems, allItems_.size()));
+    CatalogSelection selection(maxItems, allItems_.size(), page);
     static const char* const kFeaturedEmus[] = {
         "retroarch", "adrenaline", "daedalusx64", "flycast", "mgba",
         "snes9x", "picodrive", "scummvm", "vitaquake", "chocolate doom"
@@ -2281,32 +2356,31 @@ std::vector<CatalogEntry> CatalogManager::getRowEmulators(size_t maxItems) const
     // Featured emulators first
     for (const auto& e : allItems_) {
         if (e.platform == PlatformKind::Emulator && isFeatured(e)) {
-            res.push_back(e);
-            if (res.size() >= maxItems) return res;
+            if (selection.add(e)) return selection.finish();
         }
     }
     for (const auto& e : allItems_) {
         if (e.platform == PlatformKind::Emulator && !isFeatured(e)) {
-            res.push_back(e);
-            if (res.size() >= maxItems) break;
+            if (selection.add(e)) break;
         }
     }
-    return res;
+    return selection.finish();
 }
 
-std::vector<CatalogEntry> CatalogManager::getRowRoms(const std::string& systemFilter, size_t maxItems) const {
+std::vector<CatalogEntry> CatalogManager::getGamesForEmulator(const std::string& systemFilter,
+                                                            size_t maxItems, CatalogPage* page) const {
     VitaLockGuard lock(mutex_);
-    std::vector<CatalogEntry> res;
-    res.reserve(std::min(maxItems, allItems_.size()));
-    const std::string filtLow = toLowerCopy(systemFilter);
-    for (const auto& e : allItems_) {
-        if (e.platform == PlatformKind::Rom) {
-            if (!filtLow.empty() && filtLow != "all" && toLowerCopy(e.romSystem) != filtLow) continue;
-            res.push_back(e);
-            if (res.size() >= maxItems) break;
-        }
+    CatalogSelection selection(maxItems, allItems_.size(), page);
+    const std::string system = toLowerCopy(systemFilter);
+    for (const auto& entry : allItems_) {
+        if (entry.primaryUrl.empty()) continue;
+        const bool matchingRom = entry.platform == PlatformKind::Rom &&
+            (system == "all" || toLowerCopy(entry.romSystem) == system);
+        const bool matchingClassic = (system == "psp" && entry.platform == PlatformKind::PSP) ||
+                                     (system == "ps1" && entry.platform == PlatformKind::PS1);
+        if ((matchingRom || matchingClassic) && selection.add(entry)) break;
     }
-    return res;
+    return selection.finish();
 }
 
 std::vector<CatalogEntry> CatalogManager::getRowClassicsPspPs1(size_t maxItems) const {
@@ -2329,11 +2403,10 @@ std::vector<CatalogEntry> CatalogManager::getRowClassicsPspPs1(size_t maxItems) 
     return res;
 }
 
-std::vector<CatalogEntry> CatalogManager::getFiltered(int platformFilter, size_t maxItems) const {
+std::vector<CatalogEntry> CatalogManager::getFiltered(int platformFilter, size_t maxItems, CatalogPage* page) const {
     // 0 = ALL, 1 = PS VITA, 2 = PORT/HOMEBREW, 3 = UTILITIES, 4 = PLUGINS, 5 = PSP, 6 = PS1
     VitaLockGuard lock(mutex_);
-    std::vector<CatalogEntry> res;
-    res.reserve(std::min(maxItems, allItems_.size()));
+    CatalogSelection selection(maxItems, allItems_.size(), page);
     for (const auto& e : allItems_) {
         bool match = false;
         switch (platformFilter) {
@@ -2344,21 +2417,20 @@ std::vector<CatalogEntry> CatalogManager::getFiltered(int platformFilter, size_t
             case 4: match = (e.platform == PlatformKind::Plugin); break;
             case 5: match = (e.platform == PlatformKind::PSP); break;
             case 6: match = (e.platform == PlatformKind::PS1); break;
+            case 7: match = (e.platform == PlatformKind::Utility || e.platform == PlatformKind::Plugin); break;
             default: match = true; break;
         }
         if (match) {
-            res.push_back(e);
-            if (res.size() >= maxItems) break;
+            if (selection.add(e)) break;
         }
     }
-    return res;
+    return selection.finish();
 }
 
-std::vector<CatalogEntry> CatalogManager::getByCategoryCard(const std::string& categoryKey, size_t maxItems) const {
+std::vector<CatalogEntry> CatalogManager::getByCategoryCard(const std::string& categoryKey, size_t maxItems, CatalogPage* page) const {
     const std::string key = toLowerCopy(categoryKey);
     VitaLockGuard lock(mutex_);
-    std::vector<CatalogEntry> res;
-    res.reserve(std::min(maxItems, allItems_.size()));
+    CatalogSelection selection(maxItems, allItems_.size(), page);
 
     auto containsAny = [](const std::string& hay, const std::vector<const char*>& needles) {
         for (const char* nd : needles) {
@@ -2371,6 +2443,8 @@ std::vector<CatalogEntry> CatalogManager::getByCategoryCard(const std::string& c
         bool match = false;
         if (key == "ports") {
             match = (e.platform == PlatformKind::Port);
+        } else if (key == "homebrew") {
+            match = (e.platform == PlatformKind::Homebrew);
         } else if (key == "utilities") {
             match = (e.platform == PlatformKind::Utility);
         } else if (key == "plugins") {
@@ -2389,21 +2463,19 @@ std::vector<CatalogEntry> CatalogManager::getByCategoryCard(const std::string& c
             match = true;
         }
         if (match) {
-            res.push_back(e);
-            if (res.size() >= maxItems) break;
+            if (selection.add(e)) break;
         }
     }
-    return res;
+    return selection.finish();
 }
 
 std::vector<CatalogEntry> CatalogManager::getExploreFiltered(const std::string& platformKey,
                                                              const std::string& genreKey,
-                                                             size_t maxItems) const {
+                                                             size_t maxItems, CatalogPage* page) const {
     const std::string pk = toLowerCopy(platformKey);
     const std::string gk = toLowerCopy(genreKey);
     VitaLockGuard lock(mutex_);
-    std::vector<CatalogEntry> res;
-    res.reserve(std::min(maxItems, allItems_.size()));
+    CatalogSelection selection(maxItems, allItems_.size(), page);
 
     auto containsAny = [](const std::string& hay, const std::vector<const char*>& needles) {
         for (const char* nd : needles) {
@@ -2479,14 +2551,46 @@ std::vector<CatalogEntry> CatalogManager::getExploreFiltered(const std::string& 
                     "alundra", "legacy of kain", "soul reaver", "medievil", "dino crisis",
                     "clock tower", "alone in the dark", "story", "mystery", "explore", "quest"
                 });
+            } else if (gk == "sports") {
+                gMatch = containsAny(hay, {"sports", "deporte", "football", "soccer", "fútbol", "basketball",
+                                           "tennis", "baseball", "hockey", "golf", "skateboarding", "fifa", "mario strikers"});
+            } else if (gk == "puzzle") {
+                gMatch = containsAny(hay, {"puzzle", "puzle", "rompecabezas", "tetris", "sudoku",
+                                           "picross", "sokoban", "match-3", "mahjong", "minesweeper"});
+            } else if (gk == "fighting") {
+                gMatch = containsAny(hay, {"fighting game", "fighter", "juego de lucha", "beat 'em up",
+                                           "beat em up", "brawler", "tekken", "mortal kombat", "soulcalibur",
+                                           "king of fighters", "streets of rage", "final fight"});
+            } else if (gk == "strategy") {
+                gMatch = containsAny(hay, {"strategy", "estrategia", "tower defense", "turn-based tactics",
+                                           "tácticas por turnos", "command & conquer", "starcraft",
+                                           "advance wars", "civilization", "openra"});
+            } else if (gk == "simulation") {
+                gMatch = containsAny(hay, {"simulation", "simulator", "simulación", "simulador",
+                                           "city builder", "city-building", "simcity", "openrct", "openttd"});
+            } else if (gk == "shooter") {
+                gMatch = containsAny(hay, {"shooter", "disparos", "shoot 'em up", "shoot em up", "shmup",
+                                           "first-person shooting", "doom", "quake", "duke nukem", "wolfenstein",
+                                           "half-life", "serious sam", "bullet hell"});
+            } else if (gk == "arcade") {
+                gMatch = containsAny(hay, {"arcade", "recreativa", "space invaders", "pac-man", "pacman",
+                                           "pinball", "breakout", "arkanoid", "metal slug"});
+            } else if (gk == "horror") {
+                gMatch = containsAny(hay, {"horror", "terror psicológico", "juego de terror", "silent hill",
+                                           "resident evil", "alone in the dark", "amnesia", "five nights at freddy"});
+            } else if (gk == "rhythm") {
+                gMatch = containsAny(hay, {"rhythm", "juego de ritmo", "music game", "guitar hero",
+                                           "stepmania", "dance dance revolution", "osu!", "rock band"});
+            } else if (gk == "survival") {
+                gMatch = containsAny(hay, {"survival", "supervivencia", "don't starve", "minecraft",
+                                           "minetest", "terraria", "unturned", "the forest"});
             }
             if (!gMatch) continue;
         }
 
-        res.push_back(e);
-        if (res.size() >= maxItems) break;
+        if (selection.add(e)) break;
     }
-    return res;
+    return selection.finish();
 }
 
 std::vector<CatalogEntry> CatalogManager::getFavoritesList(size_t maxItems) const {
@@ -2508,16 +2612,14 @@ void CatalogManager::forceReloadVitaDb() {
     startAsyncSync(true);
 }
 
-std::vector<CatalogEntry> CatalogManager::getBySourceFilter(const std::string& sourceName, size_t maxItems) const {
+std::vector<CatalogEntry> CatalogManager::getBySourceFilter(const std::string& sourceName, size_t maxItems, CatalogPage* page) const {
     VitaLockGuard lock(mutex_);
-    std::vector<CatalogEntry> res;
-    res.reserve(std::min(maxItems, allItems_.size()));
+    CatalogSelection selection(maxItems, allItems_.size(), page);
     if (sourceName.empty() || sourceName == "all") {
         for (const auto& e : allItems_) {
-            res.push_back(e);
-            if (res.size() >= maxItems) break;
+            if (selection.add(e)) break;
         }
-        return res;
+        return selection.finish();
     }
     for (const auto& e : allItems_) {
         bool match = (e.sourceName == sourceName);
@@ -2527,29 +2629,26 @@ std::vector<CatalogEntry> CatalogManager::getBySourceFilter(const std::string& s
             }
         }
         if (match) {
-            res.push_back(e);
-            if (res.size() >= maxItems) break;
+            if (selection.add(e)) break;
         }
     }
-    return res;
+    return selection.finish();
 }
 
-std::vector<CatalogEntry> CatalogManager::search(const std::string& query, size_t maxItems) const {
+std::vector<CatalogEntry> CatalogManager::search(const std::string& query, size_t maxItems, CatalogPage* page) const {
     const std::string q = toLowerCopy(query);
     VitaLockGuard lock(mutex_);
-    std::vector<CatalogEntry> res;
-    res.reserve(std::min(maxItems, allItems_.size()));
+    CatalogSelection selection(maxItems, allItems_.size(), page);
     for (const auto& e : allItems_) {
         if (q.empty() ||
             toLowerCopy(e.title).find(q) != std::string::npos ||
             toLowerCopy(e.titleId).find(q) != std::string::npos ||
             toLowerCopy(e.publisher).find(q) != std::string::npos ||
             toLowerCopy(e.platformTag()).find(q) != std::string::npos) {
-            res.push_back(e);
-            if (res.size() >= maxItems) break;
+            if (selection.add(e)) break;
         }
     }
-    return res;
+    return selection.finish();
 }
 
 std::vector<std::pair<std::string, std::string>> CatalogManager::getAllCoverPairs() const {

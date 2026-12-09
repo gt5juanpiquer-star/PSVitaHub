@@ -27,6 +27,8 @@ public:
                              const std::string& title,
                              const std::string& platformTag);
 
+    void cancelSearch();
+
     static std::string thumbnailUrl(const std::string& videoId);
     static std::string watchUrl(const std::string& videoId);
     static std::string searchFallbackUrl(const std::string& title, const std::string& platformTag);
@@ -35,14 +37,15 @@ private:
     static int workerThreadEntry(SceSize args, void* argp);
     void workerLoop();
     void loadCache();
-    void saveCacheLocked() const;
-    static std::string searchYouTubeVideoId(const std::string& query);
+    void saveCache() const;
+    std::string searchYouTubeVideoId(const std::string& query, unsigned generation) const;
 
     mutable VitaMutex mutex_;
     std::unordered_map<std::string, std::string> cache_; // itemId -> videoId (or "" for negative cache)
     std::string pendingItemId_;
     std::string pendingQuery_;
     bool hasPending_ = false;
+    std::atomic<unsigned> searchGeneration_{0};
 
     SceUID threadId_ = -1;
     std::atomic<bool> running_{false};

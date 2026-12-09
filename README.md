@@ -1,10 +1,10 @@
-# PS Vita Hub (`PSVITAHUB`) — v1.3.3
+# PS Vita Hub (`PSVITAHUB`) — v1.4.0
 
 Cliente homebrew moderno de nueva generación para **PlayStation Vita** multi-repositorio (**PSVitaAlive + VitaDB + VitaForge + Libretro + AutoPlugin II**), renderizado de forma nativa a **960×544 / 60 FPS** con aceleración por hardware (**VitaGL**).
 
-> **Novedades en `v1.3.3`**:
-> - Corrección en el acceso a Favoritos y en el aviso de reinicio de plugins.
-> - Mejoras en la compatibilidad de descargas y reproducción de tráileres.
+**Novedades en 1.4.0.** Catálogo paginado, tarjetas por emulador y género, prioridad para la ficha abierta y mejoras en descargas, instalación y valoraciones. [Consultar todas las mejoras](CHANGELOG.md#v140)
+
+**Reportar un error.** Abre **SELECT → Opciones**, el menú **•••** de una ficha o el aviso de descarga fallida. Añade los pasos que seguiste y confirma. La app envía el diagnóstico y muestra el número de Issue. [Ver los reportes públicos](https://github.com/gt5juanpiquer-star/PSVitaHub/issues)
 
 > **Novedades en `v1.3.0`**:
 > - **Reproductor nativo de tráileres en vivo dentro de la ficha (`SceAvPlayer` + `VitaGL`)**: decodificación H.264 por hardware con reproducción embebida en bucle dentro de la tarjeta `Media` (etiqueta **`● EN VIVO`**) y visor a pantalla completa con audio al pulsar `✕`, sin salir de la app y con liberación limpia al volver atrás.
@@ -21,7 +21,7 @@ Cliente homebrew moderno de nueva generación para **PlayStation Vita** multi-re
 - **Gestor Completo de Plugins taiHEN + Copias de Seguridad**: pestañas `taiHEN` y `Backups` en Utilidades para activar/desactivar (`#`) o quitar plugins de `config.txt` y crear/restaurar copias `ux0:data/PSVitaHub/backups/config_YYYYMMDD_HHMMSS.txt` con 1 toque.
 - **Tráiler Oficial de YouTube en cada ficha**: búsqueda y caché asíncrona (`trailers_cache.json`) con tarjeta **▶ Tráiler Oficial** (`△`) que abre YouTube directamente.
 - **Sistema Global de Estrellas (1–5) y Comentarios Multi-Idioma**: conectado de serie a **Cloudflare Workers + D1**, con identificador anónimo `SHA-256` (`sceKernelGetOpenPsId`), apodo editable, filtro de idioma y teclado nativo `sceImeDialog`.
-- **Notificaciones nativas `SceLsdb` + Acelerador 4× para `archive.org` + Detector de reinicio automático**: icono real del juego en `bgdl`, lanzamiento directo al tocar la notificación completada, supresión de tarjetas `[Foto]`, BearSSL `-O3` con `ChaCha20-Poly1305` y 4 conexiones `Range` paralelas para `archive.org`.
+- **Notificaciones nativas `SceLsdb` + Acelerador 4× para `archive.org` + Detector de reinicio automático**: icono real del juego en `bgdl`, lanzamiento directo al tocar la notificación completada, BearSSL `-O3` con `ChaCha20-Poly1305` y 4 conexiones `Range` paralelas para `archive.org`.
 
 ---
 

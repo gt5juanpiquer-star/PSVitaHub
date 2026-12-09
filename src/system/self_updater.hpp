@@ -25,6 +25,7 @@ struct SelfUpdateStatus {
     std::string releaseNotes;
     std::string downloadUrl;
     uint64_t assetSizeBytes = 0;
+    std::string assetDigest;
     int progressPct = 0;
     std::string statusText;
 };

@@ -100,11 +100,23 @@ std::string extractVideoIdFromJsonOrHtml(const std::string& body) {
     return {};
 }
 
+struct SearchTransfer {
+    const std::atomic<bool>& running;
+    const std::atomic<unsigned>& currentGeneration;
+    unsigned generation;
+
+    bool cancelled() const {
+        return !running.load() || generation != currentGeneration.load();
+    }
+};
+
 bool httpGetSmall(const std::string& url,
                   const char* extraCookie,
                   long timeoutSec,
                   long& outHttpCode,
-                  std::string& outBody) {
+                  std::string& outBody,
+                  SearchTransfer& transfer) {
+    if (transfer.cancelled()) return false;
     outHttpCode = 0;
     outBody.clear();
     CURL* curl = curl_easy_init();
@@ -126,8 +138,15 @@ bool httpGetSmall(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, std::min(timeoutSec, 5L));
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeoutSec);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+        +[](void* data, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+            return static_cast<const SearchTransfer*>(data)->cancelled();
+        });
+    curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeStringCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outBody);
 
@@ -160,8 +179,7 @@ void TrailerManager::init() {
 void TrailerManager::shutdown() {
     running_ = false;
     if (threadId_ >= 0) {
-        SceUInt timeout = 1500000;
-        sceKernelWaitThreadEnd(threadId_, nullptr, &timeout);
+        sceKernelWaitThreadEnd(threadId_, nullptr, nullptr);
         sceKernelDeleteThread(threadId_);
         threadId_ = -1;
     }
@@ -181,9 +199,16 @@ void TrailerManager::requestTrailerAsync(const std::string& itemId,
     VitaLockGuard lock(mutex_);
     auto it = cache_.find(itemId);
     if (it != cache_.end() && !it->second.empty()) return;
+    ++searchGeneration_;
     pendingItemId_ = itemId;
     pendingQuery_ = title + " " + platformTag + " trailer";
     hasPending_ = true;
+}
+
+void TrailerManager::cancelSearch() {
+    VitaLockGuard lock(mutex_);
+    ++searchGeneration_;
+    hasPending_ = false;
 }
 
 std::string TrailerManager::thumbnailUrl(const std::string& videoId) {
@@ -212,11 +237,13 @@ int TrailerManager::workerThreadEntry(SceSize args, void* argp) {
 void TrailerManager::workerLoop() {
     while (running_.load()) {
         std::string itemId, query;
+        unsigned generation = 0;
         {
             VitaLockGuard lock(mutex_);
             if (hasPending_) {
                 itemId = pendingItemId_;
                 query = pendingQuery_;
+                generation = searchGeneration_.load();
                 hasPending_ = false;
             }
         }
@@ -225,16 +252,20 @@ void TrailerManager::workerLoop() {
             continue;
         }
 
-        std::string vid = searchYouTubeVideoId(query);
-        if (!vid.empty()) {
+        std::string vid = searchYouTubeVideoId(query, generation);
+        if (vid.empty()) continue;
+        {
             VitaLockGuard lock(mutex_);
-            cache_[itemId] = vid;
-            saveCacheLocked();
+            if (generation != searchGeneration_.load()) continue;
+            cache_[itemId] = std::move(vid);
         }
+        // Only this worker modifies the cache after init; readers can keep using it during disk I/O.
+        saveCache();
     }
 }
 
-std::string TrailerManager::searchYouTubeVideoId(const std::string& query) {
+std::string TrailerManager::searchYouTubeVideoId(const std::string& query, unsigned generation) const {
+    SearchTransfer transfer{running_, searchGeneration_, generation};
     const std::string enc = urlEncode(query);
     std::string body;
     long httpCode = 0;
@@ -242,7 +273,8 @@ std::string TrailerManager::searchYouTubeVideoId(const std::string& query) {
     // 1) Primary fast channel: YouTube results with CONSENT cookie (verified 200 OK & instant videoId)
     {
         const std::string ytUrl = "https://www.youtube.com/results?search_query=" + enc;
-        const bool ok = httpGetSmall(ytUrl, "CONSENT=YES+cb.20210328-17-p0.en+FX+667", 10L, httpCode, body);
+        const bool ok = httpGetSmall(ytUrl, "CONSENT=YES+cb.20210328-17-p0.en+FX+667", 10L, httpCode, body, transfer);
+        if (transfer.cancelled()) return {};
         std::string vid = ok ? extractVideoIdFromJsonOrHtml(body) : "";
         logTrailer("YT-CONSENT q='%s' http=%ld bytes=%u vid='%s'",
                    query.c_str(), httpCode, static_cast<unsigned>(body.size()), vid.c_str());
@@ -255,7 +287,8 @@ std::string TrailerManager::searchYouTubeVideoId(const std::string& query) {
         "https://inv.nadeko.net/api/v1/search?q=" + enc + "&type=video"
     };
     for (const auto& u : apiUrls) {
-        const bool ok = httpGetSmall(u, nullptr, 6L, httpCode, body);
+        const bool ok = httpGetSmall(u, nullptr, 6L, httpCode, body, transfer);
+        if (transfer.cancelled()) return {};
         std::string vid = ok ? extractVideoIdFromJsonOrHtml(body) : "";
         logTrailer("API-FALLBACK url='%s' http=%ld bytes=%u vid='%s'",
                    u.c_str(), httpCode, static_cast<unsigned>(body.size()), vid.c_str());
@@ -292,7 +325,7 @@ void TrailerManager::loadCache() {
     } catch (...) {}
 }
 
-void TrailerManager::saveCacheLocked() const {
+void TrailerManager::saveCache() const {
     sceIoMkdir("ux0:data/PSVitaHub", 0777);
     Json j = Json::object();
     for (const auto& kv : cache_) {

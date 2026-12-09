@@ -13,7 +13,7 @@ include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "PS Vita Hub")
 set(VITA_TITLEID  "PSVITAHUB")
-set(VITA_VERSION  "01.35")
+set(VITA_VERSION  "01.40")
 # Unsafe homebrew SFO attributes: full ux0/ur0/bgdl/PromoterUtil access + extended memory budget
 set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d PARENTAL_LEVEL=1 -d ATTRIBUTE=0 -d ATTRIBUTE2=12")
 
@@ -28,6 +28,7 @@ add_subdirectory(src/daemon)
 set(SOURCES
   src/main.cpp
   src/common/logger.c
+  src/common/native_bgdl.c
   src/input/touch_controller.cpp
   src/ui/ps5_renderer.cpp
   src/ui/screens.cpp
@@ -130,6 +131,7 @@ set(VPK_EXTRA_FILES
   FILE assets/fonts/Inter-Bold.ttf assets/fonts/Inter-Bold.ttf
   FILE assets/audio/bgm_ambient.ogg assets/audio/bgm_ambient.ogg
   FILE assets/splash_psvitahub.png assets/splash_psvitahub.png
+  FILE assets/certs/roots.pem assets/certs/roots.pem
   FILE "${CMAKE_CURRENT_BINARY_DIR}/src/daemon/psvitahub_daemon.suprx" plugins/psvitahub_daemon.suprx
 )
 

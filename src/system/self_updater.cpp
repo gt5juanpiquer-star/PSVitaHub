@@ -199,14 +199,12 @@ void SelfUpdater::joinFinishedThreads() {
 void SelfUpdater::shutdown() {
     stopRequested_ = true;
     if (checkThreadId_ >= 0) {
-        SceUInt to = 1500000;
-        sceKernelWaitThreadEnd(checkThreadId_, nullptr, &to);
+        sceKernelWaitThreadEnd(checkThreadId_, nullptr, nullptr);
         sceKernelDeleteThread(checkThreadId_);
         checkThreadId_ = -1;
     }
     if (installThreadId_ >= 0) {
-        SceUInt to = 1500000;
-        sceKernelWaitThreadEnd(installThreadId_, nullptr, &to);
+        sceKernelWaitThreadEnd(installThreadId_, nullptr, nullptr);
         sceKernelDeleteThread(installThreadId_);
         installThreadId_ = -1;
     }
@@ -303,8 +301,17 @@ void SelfUpdater::runCheck() {
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &stopRequested_);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+            +[](void* flag, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+                return static_cast<const std::atomic<bool>*>(flag)->load();
+            });
+        curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+        curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteStrCb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
         CURLcode res = curl_easy_perform(curl);
@@ -319,6 +326,7 @@ void SelfUpdater::runCheck() {
                 const std::string notes = j.value("body", "");
                 std::string vpkUrl;
                 uint64_t vpkSize = 0;
+                std::string vpkDigest;
 
                 if (j.contains("assets") && j["assets"].is_array()) {
                     for (const auto& a : j["assets"]) {
@@ -329,6 +337,7 @@ void SelfUpdater::runCheck() {
                         if (low.size() >= 4 && low.compare(low.size() - 4, 4, ".vpk") == 0) {
                             vpkUrl = a.value("browser_download_url", "");
                             vpkSize = a.value("size", static_cast<uint64_t>(0));
+                            if (a.contains("digest") && a["digest"].is_string()) vpkDigest = a["digest"].get<std::string>();
                             break;
                         }
                     }
@@ -341,6 +350,7 @@ void SelfUpdater::runCheck() {
                     status_.releaseNotes = (notes.size() > 240) ? notes.substr(0, 240) : notes;
                     status_.downloadUrl = vpkUrl;
                     status_.assetSizeBytes = vpkSize;
+                    status_.assetDigest = vpkDigest;
                     status_.statusText = std::string(I18n::tr("Nueva versión disponible: ", "New version available: ")) + tag;
                     BootLog::logf("SelfUpdater: update available %s (cur %s) -> %s",
                                   tag.c_str(), APP_VERSION_STR, vpkUrl.c_str());
@@ -368,10 +378,12 @@ void SelfUpdater::runCheck() {
 void SelfUpdater::runDownloadAndInstall() {
     std::string url;
     uint64_t expectedSize = 0;
+    std::string expectedDigest;
     {
         VitaLockGuard lock(mutex_);
         url = status_.downloadUrl;
         expectedSize = status_.assetSizeBytes;
+        expectedDigest = status_.assetDigest;
     }
 
     makeDirs("ux0:data/PSVitaHub/tmp");
@@ -394,7 +406,9 @@ void SelfUpdater::runDownloadAndInstall() {
         uint64_t got;
         uint64_t expected;
         bool ok;
-    } ctx{this, fd, 0, expectedSize, true};
+        SHA256_CTX sha;
+    } ctx{this, fd, 0, expectedSize, true, {}};
+    SHA256_Init(&ctx.sha);
 
     auto wrCb = +[](void* ptr, size_t sz, size_t nm, void* ud) -> size_t {
         auto* c = static_cast<DlCtx*>(ud);
@@ -407,6 +421,7 @@ void SelfUpdater::runDownloadAndInstall() {
             c->ok = false;
             return 0;
         }
+        SHA256_Update(&c->sha, ptr, tot);
         c->got += tot;
         if (c->expected > 0) {
             int pct = static_cast<int>((c->got * 70ULL) / c->expected);
@@ -427,8 +442,17 @@ void SelfUpdater::runDownloadAndInstall() {
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &stopRequested_);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+            +[](void* flag, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+                return static_cast<const std::atomic<bool>*>(flag)->load();
+            });
+        curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+        curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, wrCb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
         res = curl_easy_perform(curl);
@@ -437,7 +461,17 @@ void SelfUpdater::runDownloadAndInstall() {
     }
     sceIoClose(fd);
 
-    if (res != CURLE_OK || !ctx.ok || httpCode < 200 || httpCode >= 300) {
+    unsigned char hash[SHA256_DIGEST_LENGTH];
+    SHA256_Final(hash, &ctx.sha);
+    std::string measuredDigest = "sha256:";
+    static const char digits[] = "0123456789abcdef";
+    for (unsigned char byte : hash) {
+        measuredDigest.push_back(digits[byte >> 4]);
+        measuredDigest.push_back(digits[byte & 15]);
+    }
+    if (res != CURLE_OK || !ctx.ok || httpCode < 200 || httpCode >= 300 || ctx.got == 0 ||
+        (expectedSize && ctx.got != expectedSize) ||
+        (!expectedDigest.empty() && measuredDigest != expectedDigest)) {
         sceIoRemove(vpkPath.c_str());
         VitaLockGuard lock(mutex_);
         status_.state = SelfUpdateState::Error;
@@ -461,7 +495,7 @@ void SelfUpdater::runDownloadAndInstall() {
     bool extractOk = false;
     if (uf) {
         unz_global_info gi{};
-        if (unzGetGlobalInfo(uf, &gi) == UNZ_OK) {
+        if (unzGetGlobalInfo(uf, &gi) == UNZ_OK && gi.number_entry > 0 && unzGoToFirstFile(uf) == UNZ_OK) {
             extractOk = true;
             std::vector<uint8_t> ioBuf(32 * 1024);
             for (uLong i = 0; i < gi.number_entry && extractOk; ++i) {
@@ -471,7 +505,14 @@ void SelfUpdater::runDownloadAndInstall() {
                     extractOk = false;
                     break;
                 }
+                fn[sizeof(fn) - 1] = '\0';
                 std::string rel(fn);
+                if (fi.size_filename >= sizeof(fn) - 1 || rel.empty() || rel.front() == '/' ||
+                    rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos ||
+                    rel.find(':') != std::string::npos) {
+                    extractOk = false;
+                    break;
+                }
                 if (rel.find("..") == std::string::npos && !rel.empty()) {
                     const std::string full = stageDir + "/" + rel;
                     if (rel.back() == '/') {
@@ -489,11 +530,14 @@ void SelfUpdater::runDownloadAndInstall() {
                                         break;
                                     }
                                 }
-                                sceIoClose(outFd);
+                                const int closeResult = sceIoClose(outFd);
+                                if (n < 0 || closeResult < 0) extractOk = false;
                             } else {
                                 extractOk = false;
                             }
-                            unzCloseCurrentFile(uf);
+                            if (unzCloseCurrentFile(uf) != UNZ_OK) extractOk = false;
+                        } else {
+                            extractOk = false;
                         }
                     }
                 }
@@ -501,7 +545,7 @@ void SelfUpdater::runDownloadAndInstall() {
                     VitaLockGuard lock(mutex_);
                     status_.progressPct = 72 + static_cast<int>((i * 18ULL) / gi.number_entry);
                 }
-                if (i + 1 < gi.number_entry && unzGoToNextFile(uf) != UNZ_OK) break;
+                if (i + 1 < gi.number_entry && unzGoToNextFile(uf) != UNZ_OK) extractOk = false;
             }
         }
         unzClose(uf);
@@ -578,8 +622,7 @@ void SelfUpdater::runDownloadAndInstall() {
                     }
                     sceIoClose(out);
                     if (cpOk && done == stSrc.st_size) {
-                        sceIoRemove(RebootTracker::kInstalledDaemonPath);
-                        if (sceIoRename(tmp.c_str(), RebootTracker::kInstalledDaemonPath) >= 0) {
+                        if (replaceVitaFile(tmp, RebootTracker::kInstalledDaemonPath)) {
                             sceIoSync("ur0:", 0);
                             RebootTracker::markModuleUpdated("psvitahub_daemon.suprx");
                         } else {

@@ -3,6 +3,7 @@
 #include "common/version.hpp"
 #include "system/i18n.hpp"
 
+#include <iterator>
 #include <curl/curl.h>
 #include <json.hpp>
 #include <psp2/appmgr.h>
@@ -19,6 +20,34 @@
 namespace ps5 {
 
 namespace {
+
+constexpr size_t kMaxCatalogViewItems = 300;
+
+struct EmulatorFilter {
+    const char* label;
+    const char* system;
+    const char* emulator;
+    uint32_t color;
+    uint32_t accent;
+};
+
+constexpr EmulatorFilter kEmulatorFilters[] = {
+    {"Emus", "", "", 0x005bb5, 0x38bdf8},
+    {"ROMs", "all", "", 0x6d28d9, 0xc4b5fd},
+    {"GBA", "GBA", "mGBA", 0x4338ca, 0xa5b4fc},
+    {"SNES", "SNES", "Snes9x", 0x991b61, 0xf9a8d4},
+    {"NES", "NES", "RetroArch", 0x9f1239, 0xfda4af},
+    {"N64", "N64", "DaedalusX64", 0x047857, 0x6ee7b7},
+    {"Mega Drive", "Mega Drive", "PicoDrive", 0x155e75, 0x67e8f9},
+    {"PSP", "PSP", "Adrenaline", 0x1e40af, 0x818cf8},
+    {"PS1", "PS1", "Adrenaline", 0x475569, 0xe2e8f0},
+};
+
+
+constexpr float kCategoryCardY = 124.0f;
+constexpr float kCategoryCardHeight = 58.0f;
+constexpr float kCategoryHeaderBottom = 196.0f;
+constexpr float kCategoryGridTop = 216.0f;
 
 constexpr float kTopBarH = 78.0f;
 constexpr float kBottomBarH = 44.0f;
@@ -64,14 +93,42 @@ static const CategoryCardSpec kPlatformCards[4] = {
     {"ports",  "Ports",   "Ports",   0x0369a1, 0x08192a, 0x22d3ee}
 };
 
-static const CategoryCardSpec kGenreCards[6] = {
+static const CategoryCardSpec kGenreCards[] = {
     {"action",     "Acción",      "Action",     0x991b1b, 0x180a10, 0xf87171},
     {"racing",     "Conducción",  "Racing",     0xb45309, 0x1a1108, 0xfbbf24},
     {"rpg",        "RPG",         "RPG",        0x6d28d9, 0x130c26, 0xc4b5fd},
     {"platformer", "Plataformas", "Platformer", 0x047857, 0x071d18, 0x34d399},
     {"indie",      "Indie",       "Indie",      0x0f766e, 0x071d20, 0x5eead4},
-    {"adventure",  "Aventura",    "Adventure",  0x1d4ed8, 0x0a1428, 0x93c5fd}
+    {"adventure",  "Aventura",    "Adventure",  0x1d4ed8, 0x0a1428, 0x93c5fd},
+    {"sports",     "Deportes",    "Sports",     0x15803d, 0x0a1a0e, 0x86efac},
+    {"puzzle",     "Puzles",      "Puzzle",     0xbe185d, 0x1b0a15, 0xf9a8d4},
+    {"fighting",   "Lucha",       "Fighting",   0xc2410c, 0x1d1009, 0xfdba74},
+    {"strategy",   "Estrategia",  "Strategy",   0x4338ca, 0x100b23, 0xa5b4fc},
+    {"simulation", "Simulación",  "Simulation", 0x0369a1, 0x08192a, 0x7dd3fc},
+    {"shooter",    "Disparos",    "Shooter",    0xb91c1c, 0x1a0a0a, 0xfca5a5},
+    {"arcade",     "Arcade",      "Arcade",     0xa21caf, 0x1b0b20, 0xf0abfc},
+    {"horror",     "Terror",      "Horror",     0x475569, 0x10141b, 0xcbd5e1},
+    {"rhythm",     "Ritmo",       "Rhythm",     0x0e7490, 0x081b22, 0x67e8f9},
+    {"survival",   "Supervivencia", "Survival", 0x4d7c0f, 0x111b09, 0xbef264}
 };
+
+constexpr float kExplorePlatformHeaderY = kTopBarH + 10.0f;
+constexpr float kExplorePlatformCardY = kExplorePlatformHeaderY + 26.0f;
+constexpr float kExplorePlatformCardHeight = 58.0f;
+constexpr float kExploreGenreHeaderY = kExplorePlatformCardY + kExplorePlatformCardHeight + 12.0f;
+constexpr float kExploreGenreCardY = kExploreGenreHeaderY + 24.0f;
+constexpr float kGenreCardHeight = 58.0f;
+constexpr float kGenreCardWidth = 160.0f;
+constexpr float kGenreCardGap = 12.0f;
+constexpr float kGenreCardStride = kGenreCardWidth + kGenreCardGap;
+constexpr float kGenreViewportWidth = SCREEN_W - 2.0f * kSidePad;
+constexpr float kGenreMaxScroll = std::size(kGenreCards) * kGenreCardStride - kGenreCardGap - kGenreViewportWidth;
+constexpr float kPortsGenreCardY = 151.0f;
+constexpr float kPortsHeaderBottom = kPortsGenreCardY + kGenreCardHeight + 12.0f;
+constexpr float kPortsGridTop = kPortsHeaderBottom + 16.0f;
+constexpr float kExploreResultsHeaderY = kExploreGenreCardY + kGenreCardHeight + 16.0f;
+constexpr float kExploreHeaderBottom = kExploreResultsHeaderY + 27.0f;
+constexpr float kExploreGridTop = kExploreResultsHeaderY + 30.0f;
 
 float clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -125,14 +182,24 @@ std::string utf16ToUtf8(const uint16_t* in) {
     std::string out;
     if (!in) return out;
     for (size_t i = 0; in[i] != 0; ++i) {
-        uint16_t cp = in[i];
+        uint32_t cp = in[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && in[i + 1] >= 0xDC00 && in[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (in[++i] - 0xDC00);
+        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+            cp = 0xFFFD;
+        }
         if (cp < 0x80) {
             out.push_back(static_cast<char>(cp));
         } else if (cp < 0x800) {
             out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else {
+        } else if (cp < 0x10000) {
             out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
             out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         }
@@ -161,6 +228,18 @@ PS5StoreUI::PS5StoreUI(PS5Renderer& renderer,
                        AudioBgm& bgm,
                        SelfUpdater& updater)
     : renderer_(renderer), catalogs_(catalogs), textures_(textures), bgdl_(bgdl), bgm_(bgm), updater_(updater) {}
+
+void PS5StoreUI::shutdownWorkers() {
+    if (reportThreadId_ >= 0) {
+        sceKernelWaitThreadEnd(reportThreadId_, nullptr, nullptr);
+        sceKernelDeleteThread(reportThreadId_);
+        reportThreadId_ = -1;
+    }
+    videoTrailer_.shutdown();
+    reviews_.shutdown();
+    trailers_.shutdown();
+    storage_.shutdown();
+}
 
 void PS5StoreUI::init() {
     touchCtrl_.init();
@@ -198,6 +277,7 @@ void PS5StoreUI::init() {
 
 void PS5StoreUI::refreshActiveConfigPlugins() {
     activeConfigPlugins_ = PluginInstaller::getActiveConfigPlugins();
+    if (hubOpen_) refreshHubPluginRequirement();
 }
 
 int PS5StoreUI::preloadInitialCovers(int maxCount, int& outTotal) {
@@ -230,20 +310,15 @@ int PS5StoreUI::preloadInitialCovers(int maxCount, int& outTotal) {
 }
 
 void PS5StoreUI::tryStartDownload(const CatalogEntry& entry, DownloadMode mode, bool inHub) {
-    const BgdlManager::StorageCheckResult sp = BgdlManager::checkUx0SpaceForEntry(entry, mode);
-    if (!sp.sufficient) {
-        lowSpaceNeedBytes_ = sp.requiredBytes;
-        lowSpaceFreeBytes_ = sp.freeBytes;
-        lowSpaceTitle_ = entry.title;
-        lowSpaceModalOpen_ = true;
-        return;
-    }
+    DownloadTaskInfo current;
+    if (bgdl_.findTaskForGame(entry.id, current) &&
+        current.state != TaskState::Completed && current.state != TaskState::Failed) return;
 
-    triggerDownloadCtaAnimation(entry.id, inHub);
-    std::string immMsg;
-    if (!bgdl_.enqueueDownloadAsync(entry, mode, immMsg)) {
-        ctaConfirmTimer_ = 0.0f;
-        showToast(I18n::tr("Descarga", "Download"), immMsg);
+    std::string message;
+    if (bgdl_.enqueueDownloadAsync(entry, mode, message)) {
+        triggerDownloadCtaAnimation(entry.id, inHub);
+    } else {
+        showToast(I18n::tr("Descarga", "Download"), message);
     }
 }
 
@@ -282,62 +357,99 @@ const char* PS5StoreUI::sortModeLabel() const {
     return I18n::tr("Recientes", "Latest");
 }
 
-void PS5StoreUI::applySortToList(std::vector<CatalogEntry>& list) const {
-    if (list.size() <= 1) return;
-    auto toLowStr = [](const std::string& s) {
-        std::string out;
-        out.reserve(s.size());
-        for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
-        return out;
+CatalogPage PS5StoreUI::catalogPageQuery(size_t offset) const {
+    CatalogPage page;
+    page.offset = offset;
+    const auto alpha = [](const CatalogEntry& a, const CatalogEntry& b) {
+        return std::lexicographical_compare(a.title.begin(), a.title.end(), b.title.begin(), b.title.end(),
+            [](unsigned char x, unsigned char y) { return std::tolower(x) < std::tolower(y); });
     };
     switch (sortMode_) {
         case SortMode::Latest:
-            std::stable_sort(list.begin(), list.end(), [](const CatalogEntry& a, const CatalogEntry& b) {
-                if (a.versionDate.empty() && b.versionDate.empty()) return false;
-                if (a.versionDate.empty()) return false;
-                if (b.versionDate.empty()) return true;
-                return a.versionDate > b.versionDate;
-            });
+            page.less = [](const CatalogEntry& a, const CatalogEntry& b) { return a.versionDate > b.versionDate; };
             break;
         case SortMode::AlphaAZ:
-            std::stable_sort(list.begin(), list.end(), [&](const CatalogEntry& a, const CatalogEntry& b) {
-                return toLowStr(a.title) < toLowStr(b.title);
-            });
+            page.less = alpha;
             break;
         case SortMode::SizeDesc:
-            std::stable_sort(list.begin(), list.end(), [](const CatalogEntry& a, const CatalogEntry& b) {
-                const uint64_t sa = a.sizeBytes + a.dataFilesSizeBytes;
-                const uint64_t sb = b.sizeBytes + b.dataFilesSizeBytes;
-                return sa > sb;
-            });
+            page.less = [](const CatalogEntry& a, const CatalogEntry& b) {
+                return a.sizeBytes + a.dataFilesSizeBytes > b.sizeBytes + b.dataFilesSizeBytes;
+            };
             break;
         case SortMode::SizeAsc:
-            std::stable_sort(list.begin(), list.end(), [](const CatalogEntry& a, const CatalogEntry& b) {
+            page.less = [](const CatalogEntry& a, const CatalogEntry& b) {
                 const uint64_t sa = a.sizeBytes + a.dataFilesSizeBytes;
                 const uint64_t sb = b.sizeBytes + b.dataFilesSizeBytes;
-                if (sa == 0 && sb == 0) return false;
-                if (sa == 0) return false;
-                if (sb == 0) return true;
-                return sa < sb;
-            });
+                return sa != 0 && (sb == 0 || sa < sb);
+            };
             break;
         case SortMode::InstalledFirst:
-            std::stable_sort(list.begin(), list.end(), [&](const CatalogEntry& a, const CatalogEntry& b) {
-                if (a.isInstalled != b.isInstalled) return a.isInstalled > b.isInstalled;
-                if (a.hasUpdate != b.hasUpdate) return a.hasUpdate > b.hasUpdate;
-                return toLowStr(a.title) < toLowStr(b.title);
-            });
+            page.less = [this, alpha, ranks = std::unordered_map<const CatalogEntry*, int>{}]
+                        (const CatalogEntry& a, const CatalogEntry& b) mutable {
+                const auto rank = [&](const CatalogEntry& entry) {
+                    const auto found = ranks.find(&entry);
+                    if (found != ranks.end()) return found->second;
+                    int value = 2;
+                    if (bgdl_.isTitleInstalledCached(entry)) {
+                        std::string version;
+                        value = bgdl_.hasUpdateAvailableCached(entry, version) ? 0 : 1;
+                    }
+                    return ranks.emplace(&entry, value).first->second;
+                };
+                const int ra = rank(a);
+                const int rb = rank(b);
+                return ra == rb ? alpha(a, b) : ra < rb;
+            };
             break;
     }
+    return page;
+}
+
+void PS5StoreUI::rebuildSearchResults(bool keepPage) {
+    if (!keepPage) searchPageOffset_ = 0;
+    searchResults_.clear();
+    auto page = catalogPageQuery(searchPageOffset_);
+    searchResults_ = catalogs_.search(searchQuery_, kMaxCatalogViewItems, &page);
+    searchTotal_ = page.total;
+    if (searchPageOffset_ != 0 && searchPageOffset_ >= searchTotal_) {
+        rebuildSearchResults();
+        return;
+    }
+    searchFocusIdx_ = 0;
+    searchScrollY_ = 0.0f;
+}
+
+bool PS5StoreUI::changeCatalogPage(bool search, bool forward) {
+    size_t& offset = search ? searchPageOffset_ : gridPageOffset_;
+    const size_t total = search ? searchTotal_ : gridTotal_;
+    if (forward) {
+        if (offset + kMaxCatalogViewItems >= total) return false;
+        offset += kMaxCatalogViewItems;
+    } else {
+        if (offset == 0) return false;
+        offset -= kMaxCatalogViewItems;
+    }
+    touchScrollControl_ = false;
+    touchCtrl_.cancelInertia();
+    if (search) {
+        searchSortFocused_ = false;
+        rebuildSearchResults(true);
+    } else {
+        gridToolbarFocused_ = false;
+        gridFocusIdx_ = 0;
+        gridScrollY_ = 0.0f;
+        rebuildGridForActiveTab(true);
+    }
+    return true;
 }
 
 void PS5StoreUI::cycleSortMode() {
     const int next = (static_cast<int>(sortMode_) + 1) % 5;
     sortMode_ = static_cast<SortMode>(next);
     if (searchOpen_) {
-        searchResults_ = catalogs_.search(searchQuery_, SIZE_MAX);
+        rebuildSearchResults();
         syncInstalledFlags();
-        applySortToList(searchResults_);
+
         searchFocusIdx_ = 0;
         searchScrollY_ = 0.0f;
     } else if (activeTab_ >= static_cast<int>(TopTab::Ports)) {
@@ -439,19 +551,16 @@ void PS5StoreUI::refreshRowsFromCatalog() {
         if (i < plugs.size()) pushUnique(plugs[i]);
     }
 
-    rebuildGridForActiveTab();
+    rebuildGridForActiveTab(true);
     if (searchOpen_) {
-        searchResults_ = catalogs_.search(searchQuery_, SIZE_MAX);
+        rebuildSearchResults(true);
     }
     if (favoritesOpen_) {
         favoriteItems_ = catalogs_.getFavoritesList(120);
     }
     syncInstalledFlags();
-    if (activeTab_ >= static_cast<int>(TopTab::Ports)) {
-        applySortToList(gridItems_);
-    }
     if (searchOpen_) {
-        applySortToList(searchResults_);
+
     }
 
     const auto& curRow = getRowVector(focusedRow_);
@@ -460,48 +569,78 @@ void PS5StoreUI::refreshRowsFromCatalog() {
     }
 }
 
-void PS5StoreUI::rebuildGridForActiveTab() {
-    if (!activeSourceFilter_.empty()) {
-        gridItems_ = catalogs_.getBySourceFilter(activeSourceFilter_, SIZE_MAX);
-    } else if (activeTab_ == static_cast<int>(TopTab::Ports)) {
-        auto all = catalogs_.getRowPortsAndHomebrew(SIZE_MAX);
-        gridItems_.clear();
-        for (const auto& e : all) {
-            if (portsSubFilter_ == 0 ||
-                (portsSubFilter_ == 1 && e.platform == PlatformKind::Port) ||
-                (portsSubFilter_ == 2 && e.platform == PlatformKind::Homebrew)) {
-                gridItems_.push_back(e);
-            }
+bool PS5StoreUI::isPortsTab() const {
+    return activeTab_ == static_cast<int>(TopTab::Ports);
+}
+
+void PS5StoreUI::applyGridFilter(int index) {
+    if (isPortsTab()) {
+        if (index >= kPortsChipCount) {
+            const int genre = index - kPortsChipCount;
+            portsGenreIdx_ = portsGenreIdx_ == genre ? -1 : genre;
+            portsGenreFocusIdx_ = genre;
+            portsSubFilter_ = 0;
+        } else {
+            portsSubFilter_ = index;
+            portsGenreIdx_ = -1;
         }
     } else if (activeTab_ == static_cast<int>(TopTab::Emulators)) {
-        gridItems_.clear();
-        if (emuSubFilter_ == 0) {
-            gridItems_ = catalogs_.getRowEmulators(SIZE_MAX);
+        emuSubFilter_ = index;
+    } else {
+        utilitiesSubFilter_ = index;
+    }
+    gridFocusIdx_ = 0;
+    gridScrollY_ = 0.0f;
+    rebuildGridForActiveTab();
+    syncInstalledFlags();
+}
+
+void PS5StoreUI::rebuildGridForActiveTab(bool keepPage) {
+    if (!keepPage) gridPageOffset_ = 0;
+    gridTotal_ = 0;
+    if (activeTab_ < static_cast<int>(TopTab::Ports)) {
+        std::vector<CatalogEntry>().swap(gridItems_);
+        return;
+    }
+    gridItems_.clear();
+    auto page = catalogPageQuery(gridPageOffset_);
+    page.sourceName = activeSourceFilter_;
+    if (activeTab_ == static_cast<int>(TopTab::Ports)) {
+        if (portsGenreIdx_ >= 0) {
+            gridItems_ = catalogs_.getExploreFiltered("ports", kGenreCards[portsGenreIdx_].key,
+                                                      kMaxCatalogViewItems, &page);
+        } else if (portsSubFilter_ == 0) {
+            gridItems_ = catalogs_.getRowPortsAndHomebrew(kMaxCatalogViewItems, &page);
         } else {
-            static const char* const kSysKeys[7] = {"", "all", "GBA", "SNES", "NES", "N64", "PSP"};
-            const char* sysKey = (emuSubFilter_ >= 1 && emuSubFilter_ <= 6) ? kSysKeys[emuSubFilter_] : "all";
-            gridItems_ = catalogs_.getRowRoms(sysKey, SIZE_MAX);
+            gridItems_ = catalogs_.getByCategoryCard(portsSubFilter_ == 1 ? "ports" : "homebrew",
+                                                   kMaxCatalogViewItems, &page);
+        }
+    } else if (activeTab_ == static_cast<int>(TopTab::Emulators)) {
+        if (emuSubFilter_ == 0) {
+            gridItems_ = catalogs_.getRowEmulators(kMaxCatalogViewItems, &page);
+        } else {
+            const auto& filter = kEmulatorFilters[emuSubFilter_];
+            gridItems_ = catalogs_.getGamesForEmulator(filter.system, kMaxCatalogViewItems, &page);
         }
     } else if (activeTab_ == static_cast<int>(TopTab::Utilities)) {
-        gridItems_.clear();
         if (utilitiesSubFilter_ >= 3) {
             refreshTaihenManagerData();
             return;
         }
-        if (utilitiesSubFilter_ == 0 || utilitiesSubFilter_ == 2) {
-            auto p = catalogs_.getRowPlugins(SIZE_MAX);
-            gridItems_.insert(gridItems_.end(), p.begin(), p.end());
-        }
-        if (utilitiesSubFilter_ == 0 || utilitiesSubFilter_ == 1) {
-            auto u = catalogs_.getRowUtilities(SIZE_MAX);
-            gridItems_.insert(gridItems_.end(), u.begin(), u.end());
-        }
+        if (utilitiesSubFilter_ == 0) gridItems_ = catalogs_.getFiltered(7, kMaxCatalogViewItems, &page);
+        else if (utilitiesSubFilter_ == 1) gridItems_ = catalogs_.getRowUtilities(kMaxCatalogViewItems, &page);
+        else gridItems_ = catalogs_.getRowPlugins(kMaxCatalogViewItems, &page);
     } else if (activeTab_ == static_cast<int>(TopTab::Explore)) {
         const std::string platKey = (explorePlatformIdx_ >= 0 && explorePlatformIdx_ < kPlatformCardCount)
             ? kPlatformCards[explorePlatformIdx_].key : "";
         const std::string genreKey = (exploreGenreIdx_ >= 0 && exploreGenreIdx_ < kGenreCardCount)
             ? kGenreCards[exploreGenreIdx_].key : "";
-        gridItems_ = catalogs_.getExploreFiltered(platKey, genreKey, SIZE_MAX);
+        gridItems_ = catalogs_.getExploreFiltered(platKey, genreKey, kMaxCatalogViewItems, &page);
+    }
+    gridTotal_ = page.total;
+    if (gridPageOffset_ != 0 && gridPageOffset_ >= gridTotal_) {
+        rebuildGridForActiveTab();
+        return;
     }
     for (auto& e : gridItems_) {
         e.isInstalled = bgdl_.isTitleInstalledCached(e);
@@ -511,7 +650,6 @@ void PS5StoreUI::rebuildGridForActiveTab() {
             e.hasUpdate = bgdl_.hasUpdateAvailableCached(e, e.installedVersion);
         }
     }
-    applySortToList(gridItems_);
     if (gridFocusIdx_ >= static_cast<int>(gridItems_.size())) {
         gridFocusIdx_ = std::max(0, static_cast<int>(gridItems_.size()) - 1);
     }
@@ -565,6 +703,11 @@ void PS5StoreUI::openNativeImeKeyboard(ImeMode mode) {
         utf8ToUtf16(reviewDraftComment_, imeInputBuf_, 285);
         param.type = SCE_IME_TYPE_DEFAULT;
         param.maxTextLength = 280;
+    } else if (mode == ImeMode::ReportSteps) {
+        utf8ToUtf16(I18n::tr("¿Qué hiciste antes del fallo?", "What did you do before the error?"), imeTitleBuf_, 64);
+        utf8ToUtf16(reportSteps_, imeInputBuf_, 285);
+        param.type = SCE_IME_TYPE_DEFAULT;
+        param.maxTextLength = 280;
     } else if (mode == ImeMode::Nickname) {
         utf8ToUtf16(I18n::tr("Tu apodo en PS Vita Hub", "Your PS Vita Hub nickname"), imeTitleBuf_, 64);
         utf8ToUtf16(reviews_.getNickname(), imeInputBuf_, 32);
@@ -599,26 +742,27 @@ void PS5StoreUI::updateImeDialog() {
     SceCommonDialogStatus st = sceImeDialogGetStatus();
     if (st == SCE_COMMON_DIALOG_STATUS_FINISHED) {
         SceImeDialogResult res{};
-        sceImeDialogGetResult(&res);
-        if (res.button == SCE_IME_DIALOG_BUTTON_ENTER) {
+        const int result = sceImeDialogGetResult(&res);
+        sceImeDialogTerm();
+        imeActive_ = false;
+        if (result >= 0 && res.button == SCE_IME_DIALOG_BUTTON_ENTER) {
             std::string entered = utf16ToUtf8(imeInputBuf_);
             if (imeMode_ == ImeMode::ReviewComment) {
-                if (entered.size() > 280) entered.resize(280);
                 reviewDraftComment_ = entered;
+            } else if (imeMode_ == ImeMode::ReportSteps) {
+                reportSteps_ = entered;
             } else if (imeMode_ == ImeMode::Nickname) {
                 reviews_.setNickname(entered);
                 showToast(I18n::tr("Apodo guardado", "Nickname saved"), reviews_.getNickname());
             } else {
                 searchQuery_ = entered;
-                searchResults_ = catalogs_.search(searchQuery_, SIZE_MAX);
+                rebuildSearchResults();
                 syncInstalledFlags();
-                applySortToList(searchResults_);
+
                 searchFocusIdx_ = 0;
                 searchScrollY_ = 0.0f;
             }
         }
-        sceImeDialogTerm();
-        imeActive_ = false;
     }
 }
 
@@ -658,15 +802,31 @@ void PS5StoreUI::launchOfficialTrailer() {
     videoTrailer_.setAudioEnabled(true);
     videoTrailer_.setPaused(false);
     VideoTrailerState st = videoTrailer_.state();
-    if (st == VideoTrailerState::Idle || st == VideoTrailerState::Unavailable) {
+    if (!hubVideoStartedForId_ || st == VideoTrailerState::Idle || st == VideoTrailerState::Unavailable) {
+        hubVideoStartedForId_ = true;
         videoTrailer_.startForGame(hubEntry_.id, hubEntry_.title, hubEntry_.platformTag(), hubTrailerVideoId_);
     }
 }
 
 void PS5StoreUI::openReviewsModal() {
     reviewsModalOpen_ = true;
-    const char* myLang = I18n::isSpanish() ? "es" : "en";
-    reviews_.fetchReviewsAsync(hubEntry_.id, reviewsOnlyMyLang_ ? myLang : "all");
+    reviews_.fetchReviewsAsync(hubEntry_.id, reviewsLangFilter_);
+}
+
+void PS5StoreUI::refreshHubPluginRequirement() {
+    hubHasMissingInstallablePlugin_ = false;
+    hubFirstMissingPlugin_.clear();
+    for (const auto& req : hubEntry_.requiredPlugins) {
+        if (!PluginInstaller::isPluginActiveInSet(activeConfigPlugins_, req)) {
+            CatalogEntry tmpPlug;
+            if (catalogs_.findPluginByFilename(req, tmpPlug)) {
+                hubHasMissingInstallablePlugin_ = true;
+                hubFirstMissingPlugin_ = req;
+                break;
+            }
+        }
+    }
+
 }
 
 void PS5StoreUI::refreshTaihenManagerData() {
@@ -688,6 +848,9 @@ void PS5StoreUI::selectTopTab(int idx) {
     touchCtrl_.cancelInertia();
     touchDragHomeRow_ = -1;
     activeTab_ = (idx + kTopTabCount) % kTopTabCount;
+    if (activeTab_ < static_cast<int>(TopTab::Ports)) {
+        std::vector<CatalogEntry>().swap(gridItems_);
+    }
     if (activeTab_ == static_cast<int>(TopTab::Latest)) {
         focusedRow_ = 0;
         focusedCol_ = 0;
@@ -697,6 +860,10 @@ void PS5StoreUI::selectTopTab(int idx) {
     } else {
         gridToolbarFocused_ = false;
         gridToolbarIdx_ = 0;
+        if (activeTab_ == static_cast<int>(TopTab::Emulators)) {
+            gridToolbarFocused_ = true;
+            gridToolbarIdx_ = emuSubFilter_;
+        }
         exploreFocusZone_ = (activeTab_ == static_cast<int>(TopTab::Explore)) ? 0 : 3;
         gridFocusIdx_ = 0;
         gridScrollY_ = 0.0f;
@@ -711,6 +878,7 @@ void PS5StoreUI::openGameHub(const CatalogEntry& entry) {
     touchCtrl_.cancelInertia();
     touchDragHomeRow_ = -1;
     hubEntry_ = entry;
+    refreshHubPluginRequirement();
     hubEntry_.isInstalled = bgdl_.isTitleInstalledCached(hubEntry_);
     hubEntry_.hasUpdate = hubEntry_.isInstalled &&
                           bgdl_.hasUpdateAvailableCached(hubEntry_, hubEntry_.installedVersion);
@@ -722,7 +890,7 @@ void PS5StoreUI::openGameHub(const CatalogEntry& entry) {
     uninstallModalOpen_ = false;
     selectedMode_ = DownloadMode::FullPackage;
 
-    // Populate dynamic Ken Burns gallery slides & prefetch them in background
+    // Limit artwork requests to the game hub while it is open.
     hubGalleryUrls_.clear();
     auto addUniqueSlide = [&](const std::string& url) {
         if (url.empty() || hubGalleryUrls_.size() >= 6) return;
@@ -733,6 +901,16 @@ void PS5StoreUI::openGameHub(const CatalogEntry& entry) {
     };
     for (const auto& s : hubEntry_.screenshotUrls) addUniqueSlide(s);
     addUniqueSlide(hubEntry_.backdropUrl);
+    trailers_.cancelSearch();
+    hubTrailerVideoId_ = trailers_.getCachedVideoId(hubEntry_.id);
+    std::unordered_set<std::string> foregroundKeys{hubEntry_.coverCacheKey()};
+    if (!hubTrailerVideoId_.empty()) foregroundKeys.insert("yt_" + hubTrailerVideoId_);
+    for (size_t i = 0; i < hubGalleryUrls_.size(); ++i) {
+        foregroundKeys.insert(hubEntry_.id + "_gal_" + std::to_string(i));
+    }
+    catalogs_.setGameHubOpen(true);
+    textures_.setForegroundTextures(std::move(foregroundKeys));
+    textures_.requestTexture(hubEntry_.coverCacheKey(), hubEntry_.coverUrl);
     for (size_t i = 0; i < hubGalleryUrls_.size(); ++i) {
         textures_.prefetchTexture(hubEntry_.id + "_gal_" + std::to_string(i), hubGalleryUrls_[i], false);
     }
@@ -755,23 +933,15 @@ void PS5StoreUI::openGameHub(const CatalogEntry& entry) {
     reviewsModalAnim_ = 0.0f;
     hubDescScrollY_ = 0.0f;
     reviewsLangFilter_ = "all";
-    reviewsOnlyMyLang_ = false;
     reviewsModalOpen_ = false;
     reviewDraftComment_.clear();
     reviewDraftStars_ = 5;
-    hubTrailerVideoId_ = trailers_.getCachedVideoId(hubEntry_.id);
     hubTrailerFullscreen_ = false;
     hubVideoStartedForId_ = false;
-    videoTrailer_.stop();
-    if (hubEntry_.platform != PlatformKind::Plugin && hubEntry_.platform != PlatformKind::Rom) {
-        if (hubTrailerVideoId_.empty()) {
-            trailers_.requestTrailerAsync(hubEntry_.id, hubEntry_.title, hubEntry_.platformTag());
-        } else {
-            hubVideoStartedForId_ = true;
-        }
-        // Silent prefetch in background so clicking "Watch Trailer" starts in 0 ms!
-        videoTrailer_.prefetchForGame(hubEntry_.id, hubEntry_.title, hubEntry_.platformTag(), hubTrailerVideoId_);
-        videoTrailer_.startForGame(hubEntry_.id, hubEntry_.title, hubEntry_.platformTag(), hubTrailerVideoId_);
+    videoTrailer_.requestStop();
+    if (hubEntry_.platform != PlatformKind::Plugin && hubEntry_.platform != PlatformKind::Rom &&
+        hubTrailerVideoId_.empty()) {
+        trailers_.requestTrailerAsync(hubEntry_.id, hubEntry_.title, hubEntry_.platformTag());
     }
     reviews_.fetchReviewsAsync(hubEntry_.id, "all");
 }
@@ -787,10 +957,14 @@ void PS5StoreUI::advanceHubSlide(int delta) {
 
 void PS5StoreUI::closeGameHub() {
     hubOpen_ = false;
+    reviews_.cancelFetch();
+    trailers_.cancelSearch();
+    catalogs_.setGameHubOpen(false);
+    textures_.setForegroundTextures({});
     hubMenuOpen_ = false;
     hubTrailerFullscreen_ = false;
     bgm_.setSuppressed(false);
-    videoTrailer_.stop();
+    videoTrailer_.requestStop();
 }
 
 void PS5StoreUI::openContextMenu() {
@@ -829,74 +1003,150 @@ void PS5StoreUI::applyContextMenuOption(int idx) {
 }
 
 void PS5StoreUI::openReportModalForEntry(const CatalogEntry& entry, const std::string& preDetail) {
-    reportDraft_.title = entry.title;
+    reportDraft_ = {};
+    reportDraft_.title = entry.title.empty() ? "PS Vita Hub" : entry.title;
     reportDraft_.titleId = entry.titleId.empty() ? entry.id : entry.titleId;
-    reportDraft_.source = entry.sourceName;
-    reportDraft_.vpkUrl = entry.primaryUrl;
-    reportDraft_.dataUrl = entry.dataFilesUrl;
+    reportDraft_.source = entry.id;
     reportDraft_.errorDetail = preDetail;
     reportModalIdx_ = 0;
+    reportConfirming_ = false;
     reportModalOpen_ = true;
 }
 
-void PS5StoreUI::submitErrorReportAsync(const BgdlManager::DownloadFailureInfo& payload) {
+static std::string publicReportCode(const std::string& detail) {
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    for (size_t i = 0; i + 6 < detail.size(); ++i) {
+        if (detail.compare(i, 5, "HTTP ") == 0 && i + 8 <= detail.size() &&
+            digit(detail[i + 5]) && digit(detail[i + 6]) && digit(detail[i + 7])) return detail.substr(i, 8);
+        if (detail[i] != 'C' || detail[i + 1] < '1' || detail[i + 1] > '3' || detail[i + 2] != '-') continue;
+        size_t end = i + 3;
+        while (end < detail.size() && digit(detail[end]) && end < i + 8) ++end;
+        if (end >= i + 6 && end + 1 < detail.size() && detail[end] == '-' && digit(detail[end + 1])) {
+            return detail.substr(i, end + 2 - i);
+        }
+    }
+    return {};
+}
+
+void PS5StoreUI::reviewPublicReport(const BgdlManager::DownloadFailureInfo& payload) {
+    reportDraft_ = payload;
+    reportSteps_.clear();
+    reportCode_ = publicReportCode(payload.errorDetail);
+    reportState_.clear();
+    reportProgress_ = -1;
+    DownloadTaskInfo task;
+    if ((!payload.source.empty() && bgdl_.findTaskForGame(payload.source, task)) ||
+        (!payload.titleId.empty() && bgdl_.findTaskForGame(payload.titleId, task))) {
+        reportProgress_ = task.progressPct;
+        switch (task.state) {
+            case TaskState::Queued: reportState_ = "queued"; break;
+            case TaskState::Preparing: reportState_ = "preparing"; break;
+            case TaskState::DownloadingNativeBgdl:
+            case TaskState::DownloadingCurl: reportState_ = "downloading"; break;
+            case TaskState::ExtractingData: reportState_ = "extracting"; break;
+            case TaskState::InstallingLiveArea: reportState_ = "installing"; break;
+            case TaskState::Completed: reportState_ = "completed"; break;
+            case TaskState::Failed: reportState_ = "failed"; break;
+        }
+        if (reportCode_.empty()) reportCode_ = publicReportCode(task.statusText);
+    }
+    reportFocus_ = 0;
+    reportConfirming_ = true;
+    reportModalOpen_ = true;
+}
+
+void PS5StoreUI::submitErrorReportAsync() {
+    if (reportThreadId_ >= 0) return;
     struct ReportJob {
-        std::string jsonBody;
+        std::string body;
+        std::atomic<int>* result;
     };
-
-    nlohmann::json j;
-    j["app_version"]   = APP_VERSION_STR;
-    j["title"]         = payload.title;
-    j["title_id"]      = payload.titleId;
-    j["source"]        = payload.source;
-    j["vpk_url"]       = payload.vpkUrl;
-    j["data_url"]      = payload.dataUrl;
-    j["error_type"]    = payload.errorType;
-    j["error_detail"]  = payload.errorDetail;
-    j["free_space_mb"] = static_cast<uint64_t>(bgdl_.getCachedUx0FreeBytes() / (1024ULL * 1024ULL));
-
-    auto* job = new ReportJob{j.dump()};
+    const nlohmann::json payload = {
+        {"public_consent", true},
+        {"app_version", APP_VERSION_STR},
+        {"title", reportDraft_.title},
+        {"title_id", reportDraft_.titleId},
+        {"error_type", reportDraft_.errorType},
+        {"steps", reportSteps_},
+        {"error_code", reportCode_},
+        {"download_state", reportState_},
+        {"progress_pct", reportProgress_}
+    };
+    auto* job = new ReportJob{payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), &reportResult_};
     auto threadFn = +[](SceSize args, void* argp) -> int {
-        if (args >= sizeof(ReportJob*) && argp) {
-            ReportJob* rj = *reinterpret_cast<ReportJob**>(argp);
-            if (rj) {
-                CURL* curl = curl_easy_init();
-                if (curl) {
-                    std::string endpoint = std::string(DEFAULT_REVIEWS_API_URL) + "/api/report";
-                    struct curl_slist* hdrs = nullptr;
-                    hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
-                    auto discardCb = +[](void*, size_t sz, size_t nmemb, void*) -> size_t { return sz * nmemb; };
-                    curl_easy_setopt(curl, CURLOPT_URL, endpoint.c_str());
-                    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
-                    curl_easy_setopt(curl, CURLOPT_POST, 1L);
-                    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, rj->jsonBody.c_str());
-                    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(rj->jsonBody.size()));
-                    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-                    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-                    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-                    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
-                    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
-                    curl_easy_setopt(curl, CURLOPT_USERAGENT, "PSVitaHub/" APP_VERSION_STR);
-                    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discardCb);
-                    curl_easy_perform(curl);
-                    curl_slist_free_all(hdrs);
-                    curl_easy_cleanup(curl);
-                }
-                delete rj;
+        if (args < sizeof(ReportJob*) || !argp) return 0;
+        std::unique_ptr<ReportJob> work(*static_cast<ReportJob**>(argp));
+        int result = -2;
+        if (CURL* curl = curl_easy_init()) {
+            const std::string endpoint = std::string(DEFAULT_REVIEWS_API_URL) + "/api/report/public";
+            curl_slist* headers = curl_slist_append(nullptr, "Content-Type: application/json");
+            std::string response;
+            auto write = +[](char* data, size_t size, size_t count, void* out) -> size_t {
+                auto& text = *static_cast<std::string*>(out);
+                const size_t length = size * count;
+                if (length > 4096 - text.size()) return 0;
+                text.append(data, length);
+                return length;
+            };
+            curl_easy_setopt(curl, CURLOPT_URL, endpoint.c_str());
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+            curl_easy_setopt(curl, CURLOPT_POST, 1L);
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, work->body.c_str());
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(work->body.size()));
+            curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+            curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+            curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
+            curl_easy_setopt(curl, CURLOPT_TIMEOUT, 14L);
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+            long status = 0;
+            if (curl_easy_perform(curl) == CURLE_OK) curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+            curl_slist_free_all(headers);
+            curl_easy_cleanup(curl);
+            const auto body = nlohmann::json::parse(response, nullptr, false);
+            if (body.is_object()) {
+                const auto ok = body.find("ok");
+                const auto issue = body.find("issue_number");
+                if (status == 201 && ok != body.end() && ok->is_boolean() && ok->get<bool>() &&
+                    issue != body.end() && issue->is_number_integer()) result = issue->get<int>();
+                else if (status == 503) result = -3;
+                else if (status == 429) result = -4;
             }
         }
-        return sceKernelExitDeleteThread(0);
+        work->result->store(result > 0 ? result : std::min(result, -2));
+        return 0;
     };
 
-    SceUID th = sceKernelCreateThread("PSVH_ErrReport", threadFn, 0x10000100, 64 * 1024, 0, 0, nullptr);
-    if (th >= 0) {
-        sceKernelStartThread(th, sizeof(job), &job);
-    } else {
+    reportResult_.store(-1);
+    reportThreadId_ = sceKernelCreateThread("PSVH_ErrReport", threadFn, 0x10000100, 64 * 1024, 0, 0, nullptr);
+    if (reportThreadId_ < 0 || sceKernelStartThread(reportThreadId_, sizeof(job), &job) < 0) {
+        if (reportThreadId_ >= 0) sceKernelDeleteThread(reportThreadId_);
+        reportThreadId_ = -1;
         delete job;
+        showToast(I18n::tr("Reporte", "Report"), I18n::tr("No se pudo iniciar el envío", "Could not start sending"));
+        return;
     }
+    reportModalOpen_ = false;
+    showToast(I18n::tr("Reporte", "Report"), I18n::tr("Enviando a GitHub…", "Sending to GitHub…"));
+}
 
-    showToast(I18n::tr("¡Reporte enviado!", "Report sent!"),
-              I18n::tr("Gracias por ayudar a mejorar PS Vita Hub", "Thanks for helping improve PS Vita Hub"));
+void PS5StoreUI::pollErrorReport() {
+    if (reportThreadId_ < 0) return;
+    const int result = reportResult_.load();
+    if (result == -1) return;
+    sceKernelWaitThreadEnd(reportThreadId_, nullptr, nullptr);
+    sceKernelDeleteThread(reportThreadId_);
+    reportThreadId_ = -1;
+    if (result > 0) {
+        showToast(I18n::tr("Incidencia publicada", "Issue published"), "PSVitaHub #" + std::to_string(result));
+    } else {
+        const char* message = result == -3 ? I18n::tr("Los reportes públicos aún no están configurados", "Public reports are not configured yet")
+            : result == -4 ? I18n::tr("Límite de reportes alcanzado", "Report limit reached")
+                           : I18n::tr("GitHub no confirmó la publicación", "GitHub did not confirm the report");
+        showToast(I18n::tr("Reporte", "Report"), message);
+    }
 }
 
 void PS5StoreUI::applyTopOptionsMenuItem(int idx) {
@@ -944,6 +1194,8 @@ void PS5StoreUI::applyTopOptionsMenuItem(int idx) {
         legalFirstRunMode_ = false;
     } else if (idx == 9) {
         toggleFavoritesOverlay(1);
+    } else if (idx == 10) {
+        openReportModalForEntry(hubOpen_ ? hubEntry_ : CatalogEntry{});
     }
 }
 
@@ -954,9 +1206,9 @@ void PS5StoreUI::openSearchOverlay(bool launchKeyboard) {
     favoritesOpen_ = false;
     searchOpen_ = true;
     drawerOpen_ = false;
-    searchResults_ = catalogs_.search(searchQuery_, SIZE_MAX);
+    rebuildSearchResults();
     syncInstalledFlags();
-    applySortToList(searchResults_);
+
     searchFocusIdx_ = 0;
     searchSortFocused_ = false;
     searchScrollY_ = 0.0f;
@@ -967,6 +1219,7 @@ void PS5StoreUI::openSearchOverlay(bool launchKeyboard) {
 
 void PS5StoreUI::closeSearchOverlay() {
     searchOpen_ = false;
+    std::vector<CatalogEntry>().swap(searchResults_);
 }
 
 void PS5StoreUI::toggleFavoritesOverlay(int forceState) {
@@ -1033,6 +1286,13 @@ void PS5StoreUI::handleBackAction() {
     if (hubOpen_) {
         if (hubMenuOpen_) { hubMenuOpen_ = false; return; }
         closeGameHub();
+        return;
+    }
+    if (isPortsTab() && portsGenreIdx_ >= 0) {
+        gridToolbarFocused_ = true;
+        gridToolbarIdx_ = kPortsChipCount + portsGenreIdx_;
+        applyGridFilter(gridToolbarIdx_);
+        revealGenre(portsGenreScrollX_, portsGenreFocusIdx_);
         return;
     }
     if (activeTab_ != 0) {
@@ -1173,12 +1433,15 @@ void PS5StoreUI::handleTouchTap(float tx, float ty) {
             "Otro fallo"
         };
         if (reportCloseRect_.contains(tx, ty)) { reportModalOpen_ = false; return; }
+        if (reportConfirming_) {
+            if (reportStepsRect_.contains(tx, ty)) openNativeImeKeyboard(ImeMode::ReportSteps);
+            else if (reportSendRect_.contains(tx, ty)) submitErrorReportAsync();
+            return;
+        }
         for (int i = 0; i < 5; ++i) {
             if (reportOptionRects_[i].contains(tx, ty)) {
                 reportDraft_.errorType = kReportTypes[i];
-                if (reportDraft_.errorDetail.empty()) reportDraft_.errorDetail = kReportTypes[i];
-                reportModalOpen_ = false;
-                submitErrorReportAsync(reportDraft_);
+                reviewPublicReport(reportDraft_);
                 return;
             }
         }
@@ -1188,7 +1451,7 @@ void PS5StoreUI::handleTouchTap(float tx, float ty) {
     if (dlErrorModalOpen_) {
         if (dlErrorReportRect_.contains(tx, ty)) {
             dlErrorModalOpen_ = false;
-            submitErrorReportAsync(dlErrorInfo_);
+            reviewPublicReport(dlErrorInfo_);
         } else if (dlErrorCloseRect_.contains(tx, ty)) {
             dlErrorModalOpen_ = false;
         }
@@ -1247,7 +1510,7 @@ void PS5StoreUI::handleTouchTap(float tx, float ty) {
     }
 
     if (topOptionsOpen_) {
-        for (int i = 0; i < 10; ++i) {
+        for (int i = 0; i < kTopOptionsCount; ++i) {
             if (topOptionsItemRects_[i].contains(tx, ty)) {
                 applyTopOptionsMenuItem(i);
                 return;
@@ -1330,6 +1593,8 @@ void PS5StoreUI::handleTouchTap(float tx, float ty) {
 
     // 3) Search Overlay touch
     if (searchOpen_) {
+        if (catalogPrevRect_.contains(tx, ty) && changeCatalogPage(true, false)) return;
+        if (catalogNextRect_.contains(tx, ty) && changeCatalogPage(true, true)) return;
         if (hitRect(tx, ty, kSidePad, 18.0f, 760.0f, 48.0f)) {
             openNativeImeKeyboard();
             return;
@@ -1353,8 +1618,9 @@ void PS5StoreUI::handleTouchTap(float tx, float ty) {
             float cy = gridY0 + r * cellH;
             if (cy + kTileSize < 96.0f || cy > SCREEN_H - kBottomBarH) continue;
             if (hitRect(tx, ty, cx, cy, kTileSize, kTileSize)) {
+                CatalogEntry chosen = searchResults_[i];
                 closeSearchOverlay();
-                openGameHub(searchResults_[i]);
+                openGameHub(chosen);
                 return;
             }
         }
@@ -1372,9 +1638,9 @@ void PS5StoreUI::handleTouchTap(float tx, float ty) {
                 }
             }
             if (reviewLangToggleRect_.contains(tx, ty)) {
-                reviewsOnlyMyLang_ = !reviewsOnlyMyLang_;
                 const char* myLang = I18n::isSpanish() ? "es" : "en";
-                reviews_.fetchReviewsAsync(hubEntry_.id, reviewsOnlyMyLang_ ? myLang : "all");
+                reviewsLangFilter_ = reviewsLangFilter_ == myLang ? "all" : myLang;
+                reviews_.fetchReviewsAsync(hubEntry_.id, reviewsLangFilter_);
                 return;
             }
             if (reviewNickRect_.contains(tx, ty)) {
@@ -1387,7 +1653,7 @@ void PS5StoreUI::handleTouchTap(float tx, float ty) {
             }
             if (reviewSubmitRect_.contains(tx, ty)) {
                 const char* myLang = I18n::isSpanish() ? "es" : "en";
-                reviews_.submitReviewAsync(hubEntry_.id, reviewDraftStars_, myLang, reviewDraftComment_);
+                if (!reviews_.submitReviewAsync(hubEntry_.id, reviewDraftStars_, myLang, reviewDraftComment_)) return;
                 showToast(I18n::tr("Enviando...", "Submitting..."),
                           I18n::tr("Publicando valoración en la comunidad", "Posting community review"));
                 return;
@@ -1440,7 +1706,6 @@ void PS5StoreUI::handleTouchTap(float tx, float ty) {
         for (int li = 0; li < 4; ++li) {
             if (hubLangFilterRects_[li].contains(tx, ty)) {
                 reviewsLangFilter_ = kLangCodes[li];
-                reviewsOnlyMyLang_ = (li != 0);
                 reviews_.fetchReviewsAsync(hubEntry_.id, reviewsLangFilter_);
                 return;
             }
@@ -1567,6 +1832,8 @@ void PS5StoreUI::handleTouchTap(float tx, float ty) {
 
     // 6) Grid Tabs touch (Ports / Utilities / Explore)
     if (activeTab_ >= static_cast<int>(TopTab::Ports)) {
+        if (catalogPrevRect_.contains(tx, ty) && changeCatalogPage(false, false)) return;
+        if (catalogNextRect_.contains(tx, ty) && changeCatalogPage(false, true)) return;
         if (sortPillRect_.contains(tx, ty)) {
             cycleSortMode();
             return;
@@ -1602,13 +1869,9 @@ void PS5StoreUI::handleTouchTap(float tx, float ty) {
         } else {
             for (int i = 0; i < gridChipCount_; ++i) {
                 if (gridChipRects_[i].contains(tx, ty)) {
-                    if (activeTab_ == static_cast<int>(TopTab::Ports)) portsSubFilter_ = i;
-                    else if (activeTab_ == static_cast<int>(TopTab::Emulators)) emuSubFilter_ = i;
-                    else utilitiesSubFilter_ = i;
-                    gridFocusIdx_ = 0;
-                    gridScrollY_ = 0.0f;
-                    rebuildGridForActiveTab();
-                    syncInstalledFlags();
+                    gridToolbarIdx_ = i;
+                    if (isPortsTab() && i >= kPortsChipCount) gridToolbarFocused_ = true;
+                    applyGridFilter(i);
                     return;
                 }
             }
@@ -1661,8 +1924,11 @@ void PS5StoreUI::handleTouchTap(float tx, float ty) {
         const int cols = 5;
         const float cellW = kTileSize + kTileGap;
         const float cellH = kTileSize + 24.0f;
-        const float gridTop = isExplore ? 334.0f : 148.0f;
-        const float clipTop = isExplore ? (kTopBarH + 2.0f) : 128.0f;
+        const bool isEmulators = activeTab_ == static_cast<int>(TopTab::Emulators);
+        const float gridTop = isExplore ? kExploreGridTop :
+                (isPortsTab() ? kPortsGridTop : (isEmulators ? kCategoryGridTop : 148.0f));
+        const float clipTop = isExplore ? kExploreHeaderBottom :
+            (isPortsTab() ? kPortsHeaderBottom : (isEmulators ? kCategoryHeaderBottom : 128.0f));
         const float gridY0 = gridTop - gridScrollY_;
         if (ty >= clipTop && ty <= SCREEN_H - kBottomBarH) {
             for (size_t i = 0; i < gridItems_.size(); ++i) {
@@ -1838,9 +2104,18 @@ void PS5StoreUI::handleTouchGestures(float dt) {
 
     // 5) Grid Tabs (Ports / Utilities / Explore): vertical 1:1 drag + kinetic scroll + rubber-banding
     if (activeTab_ >= static_cast<int>(TopTab::Ports)) {
-        if (dragV || inertV) {
-            const bool isExplore = (activeTab_ == static_cast<int>(TopTab::Explore));
-            const float gridTop = isExplore ? 334.0f : 148.0f;
+        const bool isExplore = activeTab_ == static_cast<int>(TopTab::Explore);
+        const float genreY = isExplore ? kExploreGenreCardY : kPortsGenreCardY;
+        if ((isExplore || isPortsTab()) && (dragH || inertH) &&
+            tf.startY >= genreY && tf.startY < genreY + kGenreCardHeight) {
+            float& scrollX = isExplore ? exploreGenreScrollX_ : portsGenreScrollX_;
+            const bool over = TouchController::applyScrollPhysics(
+                scrollX, 0.0f, kGenreMaxScroll, dragH, tf.dragDeltaX, touchCtrl_.inertiaVelX(), dt);
+            touchCtrl_.notifyOverscrollActive(over);
+        } else if (dragV || inertV) {
+            const bool isEmulators = activeTab_ == static_cast<int>(TopTab::Emulators);
+            const float gridTop = isExplore ? kExploreGridTop :
+                (isPortsTab() ? kPortsGridTop : (isEmulators ? kCategoryGridTop : 148.0f));
             const int totalRows = static_cast<int>((gridItems_.size() + 4) / 5);
             const float maxScroll = std::max(0.0f, gridTop + totalRows * cellH - kContentSafeBottom);
             touchScrollControl_ = true;
@@ -2027,13 +2302,20 @@ void PS5StoreUI::handleInput(const InputState& input) {
             "Otro fallo"
         };
         if (input.pressed & SCE_CTRL_CIRCLE) { reportModalOpen_ = false; return; }
+        if (reportConfirming_) {
+            if (input.navUp || input.navLeft) reportFocus_ = 0;
+            if (input.navDown || input.navRight) reportFocus_ = 1;
+            if (input.pressed & SCE_CTRL_CROSS) {
+                if (reportFocus_ == 0) openNativeImeKeyboard(ImeMode::ReportSteps);
+                else submitErrorReportAsync();
+            }
+            return;
+        }
         if (input.navUp) reportModalIdx_ = (reportModalIdx_ + 4) % 5;
         if (input.navDown) reportModalIdx_ = (reportModalIdx_ + 1) % 5;
         if (input.pressed & SCE_CTRL_CROSS) {
             reportDraft_.errorType = kReportTypes[reportModalIdx_];
-            if (reportDraft_.errorDetail.empty()) reportDraft_.errorDetail = kReportTypes[reportModalIdx_];
-            reportModalOpen_ = false;
-            submitErrorReportAsync(reportDraft_);
+            reviewPublicReport(reportDraft_);
         }
         return;
     }
@@ -2043,7 +2325,7 @@ void PS5StoreUI::handleInput(const InputState& input) {
             dlErrorModalOpen_ = false;
         } else if (input.pressed & SCE_CTRL_CROSS) {
             dlErrorModalOpen_ = false;
-            submitErrorReportAsync(dlErrorInfo_);
+            reviewPublicReport(dlErrorInfo_);
         }
         return;
     }
@@ -2104,8 +2386,8 @@ void PS5StoreUI::handleInput(const InputState& input) {
 
     if (topOptionsOpen_) {
         if (input.pressed & SCE_CTRL_CIRCLE) { topOptionsOpen_ = false; return; }
-        if (input.navUp) topOptionsIdx_ = (topOptionsIdx_ + 9) % 10;
-        if (input.navDown) topOptionsIdx_ = (topOptionsIdx_ + 1) % 10;
+        if (input.navUp) topOptionsIdx_ = (topOptionsIdx_ + kTopOptionsCount - 1) % kTopOptionsCount;
+        if (input.navDown) topOptionsIdx_ = (topOptionsIdx_ + 1) % kTopOptionsCount;
         if (input.pressed & SCE_CTRL_CROSS) {
             applyTopOptionsMenuItem(topOptionsIdx_);
         }
@@ -2189,6 +2471,8 @@ void PS5StoreUI::handleInput(const InputState& input) {
             return;
         }
         if (total > 0) {
+            if (input.navDown && searchFocusIdx_ + cols >= total && changeCatalogPage(true, true)) return;
+            if (input.navLeft && searchFocusIdx_ == 0 && changeCatalogPage(true, false)) return;
             if (input.navRight && searchFocusIdx_ + 1 < total) ++searchFocusIdx_;
             if (input.navLeft && searchFocusIdx_ > 0) --searchFocusIdx_;
             if (input.navDown && searchFocusIdx_ + cols < total) searchFocusIdx_ += cols;
@@ -2280,15 +2564,14 @@ void PS5StoreUI::handleInput(const InputState& input) {
             if (input.navRight && reviewDraftStars_ < 5) ++reviewDraftStars_;
             if (input.pressed & SCE_CTRL_TRIANGLE) { openNativeImeKeyboard(ImeMode::ReviewComment); return; }
             if (input.pressed & SCE_CTRL_SQUARE) {
-                reviewsOnlyMyLang_ = !reviewsOnlyMyLang_;
                 const char* myLang = I18n::isSpanish() ? "es" : "en";
-                reviewsLangFilter_ = reviewsOnlyMyLang_ ? myLang : "all";
+                reviewsLangFilter_ = reviewsLangFilter_ == myLang ? "all" : myLang;
                 reviews_.fetchReviewsAsync(hubEntry_.id, reviewsLangFilter_);
                 return;
             }
             if (input.pressed & SCE_CTRL_CROSS) {
                 const char* myLang = I18n::isSpanish() ? "es" : "en";
-                reviews_.submitReviewAsync(hubEntry_.id, reviewDraftStars_, myLang, reviewDraftComment_);
+                if (!reviews_.submitReviewAsync(hubEntry_.id, reviewDraftStars_, myLang, reviewDraftComment_)) return;
                 showToast(I18n::tr("Enviando...", "Submitting..."),
                           I18n::tr("Publicando valoración en la comunidad", "Posting community review"));
                 return;
@@ -2422,21 +2705,35 @@ void PS5StoreUI::handleInput(const InputState& input) {
 
         // Ports / Emulators / Utilities: full D-Pad navigation across Filter Chips (0..gridChipCount_-1) + Sort Pill
         if (!isExplore && gridToolbarFocused_) {
-            const int maxToolbarIdx = gridChipCount_;
-            if (input.navLeft && gridToolbarIdx_ > 0) --gridToolbarIdx_;
-            if (input.navRight && gridToolbarIdx_ < maxToolbarIdx) ++gridToolbarIdx_;
-            if (input.navDown) {
-                gridToolbarFocused_ = false;
+            if (isPortsTab()) {
+                const bool onGenre = gridToolbarIdx_ >= kPortsChipCount && gridToolbarIdx_ < gridChipCount_;
+                if (onGenre) {
+                    if (input.navLeft && gridToolbarIdx_ > kPortsChipCount) --gridToolbarIdx_;
+                    if (input.navRight && gridToolbarIdx_ + 1 < gridChipCount_) ++gridToolbarIdx_;
+                    portsGenreFocusIdx_ = gridToolbarIdx_ - kPortsChipCount;
+                    if (input.navLeft || input.navRight) revealGenre(portsGenreScrollX_, portsGenreFocusIdx_);
+                    if (input.navUp) gridToolbarIdx_ = portsSubFilter_;
+                    if (input.navDown && !gridItems_.empty()) gridToolbarFocused_ = false;
+                } else {
+                    if (input.navLeft && gridToolbarIdx_ > 0) {
+                        gridToolbarIdx_ = gridToolbarIdx_ == gridChipCount_ ? kPortsChipCount - 1 : gridToolbarIdx_ - 1;
+                    }
+                    if (input.navRight && gridToolbarIdx_ < kPortsChipCount) {
+                        gridToolbarIdx_ = gridToolbarIdx_ + 1 == kPortsChipCount ? gridChipCount_ : gridToolbarIdx_ + 1;
+                    }
+                    if (input.navDown) {
+                        gridToolbarIdx_ = kPortsChipCount + portsGenreFocusIdx_;
+                        revealGenre(portsGenreScrollX_, portsGenreFocusIdx_);
+                    }
+                }
+            } else {
+                if (input.navLeft && gridToolbarIdx_ > 0) --gridToolbarIdx_;
+                if (input.navRight && gridToolbarIdx_ < gridChipCount_) ++gridToolbarIdx_;
+                if (input.navDown) gridToolbarFocused_ = false;
             }
             if (input.pressed & SCE_CTRL_CROSS) {
                 if (gridToolbarIdx_ < gridChipCount_) {
-                    if (activeTab_ == static_cast<int>(TopTab::Ports)) portsSubFilter_ = gridToolbarIdx_;
-                    else if (activeTab_ == static_cast<int>(TopTab::Emulators)) emuSubFilter_ = gridToolbarIdx_;
-                    else utilitiesSubFilter_ = gridToolbarIdx_;
-                    gridFocusIdx_ = 0;
-                    gridScrollY_ = 0.0f;
-                    rebuildGridForActiveTab();
-                    syncInstalledFlags();
+                    applyGridFilter(gridToolbarIdx_);
                 } else {
                     cycleSortMode();
                 }
@@ -2490,6 +2787,7 @@ void PS5StoreUI::handleInput(const InputState& input) {
             if (input.navLeft && explorePlatFocusIdx_ > 0) --explorePlatFocusIdx_;
             if (input.navDown) {
                 exploreFocusZone_ = 1;
+                revealGenre(exploreGenreScrollX_, exploreGenreFocusIdx_);
             }
             if (input.pressed & SCE_CTRL_CROSS) {
                 explorePlatformIdx_ = (explorePlatformIdx_ == explorePlatFocusIdx_) ? -1 : explorePlatFocusIdx_;
@@ -2503,12 +2801,9 @@ void PS5StoreUI::handleInput(const InputState& input) {
         if (isExplore && exploreFocusZone_ == 1) {
             if (input.navRight && exploreGenreFocusIdx_ + 1 < kGenreCardCount) ++exploreGenreFocusIdx_;
             if (input.navLeft && exploreGenreFocusIdx_ > 0) --exploreGenreFocusIdx_;
-            if (input.navUp) {
-                exploreFocusZone_ = 0;
-            }
-            if (input.navDown) {
-                exploreFocusZone_ = 2; // Focus Sort pill cleanly!
-            }
+            if (input.navLeft || input.navRight) revealGenre(exploreGenreScrollX_, exploreGenreFocusIdx_);
+            if (input.navUp) exploreFocusZone_ = 0;
+            if (input.navDown) exploreFocusZone_ = 2;
             if (input.pressed & SCE_CTRL_CROSS) {
                 exploreGenreIdx_ = (exploreGenreIdx_ == exploreGenreFocusIdx_) ? -1 : exploreGenreFocusIdx_;
                 gridFocusIdx_ = 0;
@@ -2521,6 +2816,7 @@ void PS5StoreUI::handleInput(const InputState& input) {
         if (isExplore && exploreFocusZone_ == 2) {
             if (input.navUp) {
                 exploreFocusZone_ = 1;
+                revealGenre(exploreGenreScrollX_, exploreGenreFocusIdx_);
             } else if (input.navDown && !gridItems_.empty()) {
                 exploreFocusZone_ = 3;
             } else if (input.pressed & SCE_CTRL_CROSS) {
@@ -2532,6 +2828,8 @@ void PS5StoreUI::handleInput(const InputState& input) {
         const int total = static_cast<int>(gridItems_.size());
         const int cols = 5;
         if (total > 0) {
+            if (input.navDown && gridFocusIdx_ + cols >= total && changeCatalogPage(false, true)) return;
+            if (input.navLeft && gridFocusIdx_ == 0 && changeCatalogPage(false, false)) return;
             if (input.navRight && gridFocusIdx_ + 1 < total) ++gridFocusIdx_;
             if (input.navLeft && gridFocusIdx_ > 0) --gridFocusIdx_;
             if (input.navDown && gridFocusIdx_ + cols < total) gridFocusIdx_ += cols;
@@ -2542,9 +2840,14 @@ void PS5StoreUI::handleInput(const InputState& input) {
                     exploreFocusZone_ = 2; // Up from Row 0 -> Sort pill
                 } else {
                     gridToolbarFocused_ = true;
-                    const int activeChip = (activeTab_ == static_cast<int>(TopTab::Ports))
-                        ? portsSubFilter_ : utilitiesSubFilter_;
-                    gridToolbarIdx_ = ((gridFocusIdx_ % cols) >= 3) ? 3 : activeChip;
+                    if (isPortsTab()) {
+                        gridToolbarIdx_ = kPortsChipCount + portsGenreFocusIdx_;
+                        revealGenre(portsGenreScrollX_, portsGenreFocusIdx_);
+                    } else {
+                        const int activeChip = activeTab_ == static_cast<int>(TopTab::Emulators)
+                            ? emuSubFilter_ : utilitiesSubFilter_;
+                        gridToolbarIdx_ = ((gridFocusIdx_ % cols) >= 3) ? gridChipCount_ : activeChip;
+                    }
                 }
             }
             if (input.pressed & SCE_CTRL_CROSS) {
@@ -2552,7 +2855,13 @@ void PS5StoreUI::handleInput(const InputState& input) {
             }
         } else if (input.navUp) {
             if (isExplore) exploreFocusZone_ = 2;
-            else gridToolbarFocused_ = true;
+            else {
+                gridToolbarFocused_ = true;
+                if (isPortsTab()) {
+                    gridToolbarIdx_ = kPortsChipCount + portsGenreFocusIdx_;
+                    revealGenre(portsGenreScrollX_, portsGenreFocusIdx_);
+                }
+            }
         }
         return;
     }
@@ -2579,6 +2888,8 @@ void PS5StoreUI::handleInput(const InputState& input) {
 }
 
 void PS5StoreUI::prefetchNearbyCovers() {
+    if (hubOpen_) return;
+
     // Only run prefetch when focus/view/catalog actually changes (zero per-frame mutex/string overhead!)
     uint64_t sig = static_cast<uint64_t>(activeTab_ & 0xF);
     sig = (sig << 8) ^ static_cast<uint64_t>(focusedRow_ & 0xFF);
@@ -2626,6 +2937,8 @@ void PS5StoreUI::prefetchNearbyCovers() {
 }
 
 void PS5StoreUI::update(float dt, const InputState& input) {
+    pollErrorReport();
+    videoTrailer_.finishStopIfReady();
     lastDt_ = clampf(dt, 0.001f, 0.05f);
     updateSystemInfo(lastDt_);
     updateImeDialog();
@@ -2665,7 +2978,7 @@ void PS5StoreUI::update(float dt, const InputState& input) {
     }
 
     CatalogStatus st = catalogs_.status();
-    if (st.synced && st.syncGeneration != lastSyncGen_) {
+    if (!hubOpen_ && st.synced && st.syncGeneration != lastSyncGen_) {
         lastSyncGen_ = st.syncGeneration;
         bgdl_.refreshInstalledCache();
         refreshRowsFromCatalog();
@@ -2748,13 +3061,15 @@ void PS5StoreUI::update(float dt, const InputState& input) {
             std::string foundVid = trailers_.getCachedVideoId(hubEntry_.id);
             if (!foundVid.empty()) {
                 hubTrailerVideoId_ = foundVid;
-                textures_.prefetchTexture("yt_" + foundVid, TrailerManager::thumbnailUrl(foundVid), false);
+                const std::string thumbnailKey = "yt_" + foundVid;
+                textures_.addForegroundTexture(thumbnailKey);
+                textures_.prefetchTexture(thumbnailKey, TrailerManager::thumbnailUrl(foundVid), false);
             }
         }
         ReviewSubmitStatus rst = reviews_.pollSubmitStatus();
         if (rst.done) {
             showToast(rst.ok ? I18n::tr("Valoración", "Review") : I18n::tr("Error", "Error"), rst.message);
-            if (rst.ok) reviewDraftComment_.clear();
+            if (rst.ok && rst.itemId == hubEntry_.id) reviewDraftComment_.clear();
         }
     }
 
@@ -2781,7 +3096,8 @@ void PS5StoreUI::update(float dt, const InputState& input) {
     hubTrailerModalAnim_ = std::clamp(hubTrailerModalAnim_ + (hubTrailerFullscreen_ ? lastDt_ : -lastDt_) * kModalSpeed, 0.0f, 1.0f);
     if (hubTrailerPendingStop_ && !hubTrailerFullscreen_ && hubTrailerModalAnim_ <= 0.001f) {
         hubTrailerPendingStop_ = false;
-        videoTrailer_.stop();
+        videoTrailer_.requestStop();
+        hubVideoStartedForId_ = false;
     }
     if (hubFullscreenMediaIdx_ >= 0) {
         hubLastFullscreenMediaIdx_ = hubFullscreenMediaIdx_;
@@ -3028,7 +3344,7 @@ void PS5StoreUI::renderTopOptionsPopover() {
     std::string favLabel = std::string(I18n::tr("Favoritos (", "Favorites (")) +
                            std::to_string(catalogs_.favoritesCount()) + ")";
 
-    std::string items[10] = {
+    std::string items[kTopOptionsCount] = {
         std::string(I18n::tr("Música ambiente: ", "Ambient music: ")) +
             (bgm_.isMuted() ? I18n::tr("Desactivada", "Muted") : I18n::tr("Activada", "On")),
         std::string(I18n::tr("Idioma: ", "Language: ")) +
@@ -3040,13 +3356,14 @@ void PS5StoreUI::renderTopOptionsPopover() {
         I18n::tr("Almacenamiento y limpieza", "Storage & Cleanup"),
         I18n::tr("Agradecimientos", "Credits & Acknowledgments"),
         I18n::tr("Aviso Legal / Disclaimer", "Legal Disclaimer"),
-        favLabel
+        favLabel,
+        I18n::tr("Reportar error en GitHub", "Report issue on GitHub")
     };
 
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < kTopOptionsCount; ++i) {
         const bool sel = (i == topOptionsIdx_);
-        const float oy = popY + 8.0f + i * 39.8f;
-        topOptionsItemRects_[i] = {popX + 8.0f, oy, popW - 16.0f, 35.8f};
+        const float oy = popY + 8.0f + i * 36.0f;
+        topOptionsItemRects_[i] = {popX + 8.0f, oy, popW - 16.0f, 33.0f};
         if (sel) {
             renderer_.drawRoundedRect(topOptionsItemRects_[i].x, topOptionsItemRects_[i].y,
                                       topOptionsItemRects_[i].w, topOptionsItemRects_[i].h, 9.0f, Color::hex(0xffffff));
@@ -3221,6 +3538,37 @@ void PS5StoreUI::renderReportErrorModal() {
     renderer_.drawTextTruncated(reportDraft_.title + "  (" + reportDraft_.titleId + ")",
                                 mx + 24.0f, my + 46.0f, mw - 48.0f, FontWeight::Medium, 13.0f, Color::hex(0x94a3b8));
 
+    if (reportConfirming_) {
+        renderer_.drawText(I18n::tr("Se publicará en GitHub Issues", "This will be public on GitHub Issues"),
+                           mx + 24.0f, my + 76.0f, FontWeight::Bold, 16.0f, Color::hex(0xfbbf24));
+        renderer_.drawTextTruncated(reportDraft_.errorType, mx + 24.0f, my + 104.0f, mw - 48.0f,
+                                   FontWeight::Medium, 14.0f, Color::hex(0xe2e8f0));
+        std::string diag = std::string("PSVitaHub v" APP_VERSION_STR);
+        if (!reportCode_.empty()) diag += " • " + reportCode_;
+        if (reportProgress_ >= 0) diag += " • " + std::to_string(reportProgress_) + "%";
+        renderer_.drawText(diag, mx + 24.0f, my + 130.0f,
+                           FontWeight::Regular, 13.0f, Color::hex(0x94a3b8));
+        reportStepsRect_ = {mx + 24.0f, my + 154.0f, mw - 48.0f, 94.0f};
+        renderer_.drawRoundedRect(reportStepsRect_.x, reportStepsRect_.y, reportStepsRect_.w,
+                                  reportStepsRect_.h, 10.0f,
+                                  reportFocus_ == 0 ? Color::hex(0x1e3a5f) : Color::hex(0x1e293b));
+        renderer_.drawTextWrapped(reportSteps_.empty()
+            ? I18n::tr("Añadir los pasos que llevaron al fallo", "Add the steps that led to the error")
+            : reportSteps_, mx + 38.0f, my + 167.0f, mw - 76.0f, 4,
+            FontWeight::Medium, 13.5f, Color::hex(0xffffff), 1.2f);
+        renderer_.drawText(I18n::tr("Revisa el texto antes de publicar.", "Review your text before publishing."),
+                           mx + 24.0f, my + 266.0f, FontWeight::Regular, 13.0f, Color::hex(0x94a3b8));
+        reportSendRect_ = {mx + 24.0f, my + mh - 49.0f, 230.0f, 36.0f};
+        reportCloseRect_ = {mx + mw - 144.0f, my + mh - 49.0f, 120.0f, 36.0f};
+        renderer_.drawRoundedRect(reportSendRect_.x, reportSendRect_.y, reportSendRect_.w, reportSendRect_.h,
+                                  18.0f, reportFocus_ == 1 ? Color::hex(0x0070d1) : Color::hex(0x1e293b));
+        renderer_.drawText(I18n::tr("Publicar incidencia", "Publish issue"), mx + 40.0f, my + mh - 40.0f,
+                           FontWeight::Bold, 14.0f, Color::hex(0xffffff));
+        renderer_.drawText(I18n::tr("○ Cancelar", "○ Cancel"), mx + mw - 120.0f, my + mh - 40.0f,
+                           FontWeight::Medium, 14.0f, Color::hex(0xe2e8f0));
+        return;
+    }
+
     const char* kLabels[5] = {
         I18n::tr("Error al descargar VPK", "VPK download error"),
         I18n::tr("Error al descargar Data Files", "Data Files download error"),
@@ -3248,7 +3596,7 @@ void PS5StoreUI::renderReportErrorModal() {
     renderer_.drawText(I18n::tr("○ Cancelar", "○ Cancel"),
                        reportCloseRect_.x + 60.0f, reportCloseRect_.y + 8.0f,
                        FontWeight::Bold, 13.5f, Color::hex(0xe2e8f0), 0.5f);
-    renderer_.drawText(I18n::tr("✕ Enviar reporte", "✕ Send report"),
+    renderer_.drawText(I18n::tr("✕ Revisar reporte", "✕ Review report"),
                        mx + 26.0f, my + mh - 36.0f, FontWeight::Bold, 13.5f, Color::hex(0x7dd3fc));
 }
 
@@ -3311,8 +3659,28 @@ void PS5StoreUI::renderFooterBar() {
         }
     };
 
-    drawKeyPill("START", I18n::tr("Sincronizar", "Sync"), &footerSyncRect_);
-    drawKeyPill("SELECT", I18n::tr("Opciones", "Options"), &footerOptRect_);
+    catalogPrevRect_ = {};
+    catalogNextRect_ = {};
+    const bool showCatalogPages = searchOpen_ ||
+        (!favoritesOpen_ && activeTab_ >= static_cast<int>(TopTab::Ports) && gridTotal_ > 0);
+    if (showCatalogPages) {
+        footerSyncRect_ = {};
+        footerOptRect_ = {};
+        const size_t total = searchOpen_ ? searchTotal_ : gridTotal_;
+        const size_t offset = searchOpen_ ? searchPageOffset_ : gridPageOffset_;
+        if (offset > 0) drawKeyPill("<", I18n::tr("Anterior", "Previous"), &catalogPrevRect_);
+        if (offset + kMaxCatalogViewItems < total) {
+            drawKeyPill(">", I18n::tr("Siguiente", "Next"), &catalogNextRect_);
+        }
+        const size_t first = total > 0 ? offset + 1 : 0;
+        const size_t last = std::min(total, offset + kMaxCatalogViewItems);
+        const std::string range = std::to_string(first) + "–" + std::to_string(last) +
+            I18n::tr(" de ", " of ") + std::to_string(total);
+        renderer_.drawText(range, lx, y + 13.5f, FontWeight::Medium, 13.5f, Color::hex(0xe2e8f0));
+    } else {
+        drawKeyPill("START", I18n::tr("Sincronizar", "Sync"), &footerSyncRect_);
+        drawKeyPill("SELECT", I18n::tr("Opciones", "Options"), &footerOptRect_);
+    }
 
     // Right: PlayStation button prompts (localized, zero technical logs)
     float x = SCREEN_W - kSidePad;
@@ -3609,6 +3977,62 @@ void PS5StoreUI::renderHomeBrowseView(float dt) {
     renderer_.popScissor();
 }
 
+void PS5StoreUI::renderCatalogCategoryCard(const UiRect& rect, const char* label, const char* subtitle,
+                                           uint32_t color, uint32_t background, uint32_t accent,
+                                           bool selected, bool focused) {
+    constexpr float radius = 11.0f;
+    if (focused) {
+        renderer_.drawPS5DoubleFocusRing(rect.x, rect.y, rect.w, rect.h, radius, renderer_.elapsedTime());
+    } else if (selected) {
+        renderer_.drawRoundedRectOutline(rect.x - 2.0f, rect.y - 2.0f, rect.w + 4.0f, rect.h + 4.0f,
+                                         radius + 2.0f, 2.2f, Color::hex(0x38bdf8));
+    }
+    renderer_.drawRoundedRectGradientH(rect.x, rect.y, rect.w, rect.h, radius, Color::hex(background), Color::hex(color));
+    renderer_.drawAmbientGlow(rect.x + rect.w * 0.84f, rect.y + rect.h * 0.30f, rect.w * 0.48f,
+                              Color::hex(accent), 0.45f);
+    renderer_.drawGradientRectV(rect.x, rect.y + rect.h * 0.32f, rect.w, rect.h * 0.68f,
+                                Color::hex(0x04070e, 0.0f), Color::hex(0x04070e, 0.72f));
+    const bool compact = rect.w < 150.0f;
+    const float pad = compact ? 8.0f : 14.0f;
+    const float labelWidth = rect.w - pad * 2.0f - (!compact && selected ? 18.0f : 0.0f);
+    renderer_.drawTextTruncated(label, rect.x + pad, rect.y + (*subtitle ? 10.0f : 18.0f), labelWidth,
+                                FontWeight::Bold, compact ? 14.0f : 19.0f, Color::hex(0xffffff));
+    if (*subtitle) {
+        renderer_.drawTextTruncated(subtitle, rect.x + pad, rect.y + 32.0f, rect.w - pad * 2.0f,
+                                    FontWeight::Medium, 10.5f, Color::hex(0xe2e8f0));
+    }
+    if (selected) {
+        const float x = rect.x + rect.w - (compact ? 11.0f : 18.0f);
+        const float y = rect.y + (compact ? rect.h - 10.0f : rect.h * 0.5f);
+        renderer_.drawCircle(x, y, compact ? 6.0f : 9.0f, Color::hex(0x38bdf8), 16);
+        renderer_.drawCheckIcon(x, y, compact ? 7.0f : 10.5f, Color::hex(0x070a10));
+    }
+}
+
+void PS5StoreUI::revealGenre(float& scrollX, int index) {
+    const float left = index * kGenreCardStride;
+    scrollX = clampf(scrollX, left + kGenreCardWidth - kGenreViewportWidth, left);
+    scrollX = clampf(scrollX, 0.0f, kGenreMaxScroll);
+}
+
+void PS5StoreUI::renderGenreRow(float y, float& scrollX, int selected, int focused, UiRect* hits) {
+    static_assert(std::size(kGenreCards) == kGenreCardCount);
+    renderer_.pushScissor(kSidePad - 5.0f, y - 5.0f, kGenreViewportWidth + 10.0f, kGenreCardHeight + 10.0f);
+    for (int i = 0; i < kGenreCardCount; ++i) {
+        const float x = kSidePad + i * kGenreCardStride - scrollX;
+        const float left = std::max(x, kSidePad - 5.0f);
+        const float right = std::min(x + kGenreCardWidth, SCREEN_W - kSidePad + 5.0f);
+        hits[i] = {};
+        if (right <= left) continue;
+        hits[i] = {left, y, right - left, kGenreCardHeight};
+        const auto& card = kGenreCards[i];
+        renderCatalogCategoryCard({x, y, kGenreCardWidth, kGenreCardHeight},
+                                  I18n::tr(card.labelEs, card.labelEn), "",
+                                  card.c1, card.c2, card.accent, i == selected, i == focused);
+    }
+    renderer_.popScissor();
+}
+
 void PS5StoreUI::renderGridTabView(float dt) {
     const bool isExplore = (activeTab_ == static_cast<int>(TopTab::Explore));
     const bool isUtilities = (activeTab_ == static_cast<int>(TopTab::Utilities));
@@ -3617,41 +4041,19 @@ void PS5StoreUI::renderGridTabView(float dt) {
     const float cellH = kTileSize + 24.0f;
 
     if (isExplore) {
-        // Unified scrollable flow in Explore:
-        // Block 1 (Platforms) -> 24px gap -> Block 2 (Genres) -> 24px gap -> Results Grid.
-        // Everything scrolls smoothly together inside strict glScissor below TopBar (ZERO overlaps!).
-        const float platHdrY = kTopBarH + 10.0f;     // 88
-        const float platCardY = platHdrY + 26.0f;    // 114
-        const float platCardH = 58.0f;               // bottom = 172
-        const float genreHdrY = platCardY + platCardH + 24.0f; // 196 (24px margin!)
-        const float genreCardY = genreHdrY + 26.0f;  // 222
-        const float genreCardH = 58.0f;              // bottom = 280
-        const float resHdrY = genreCardY + genreCardH + 24.0f; // 304 (24px margin!)
-        const float gridTop = resHdrY + 30.0f;       // 334 (30px clearance before covers!)
-
+        const float gridTop = kExploreGridTop;
         if (!touchScrollControl_) {
             const int focusedRow = gridFocusIdx_ / cols;
-            float targetScrollY = 0.0f;
-            if (exploreFocusZone_ == 2) {
-                targetScrollY = std::max(0.0f, resHdrY - (kTopBarH + 40.0f));
-            } else if (exploreFocusZone_ == 3) {
-                const float rowTop = gridTop + focusedRow * cellH;
-                const float rowBot = rowTop + kTileSize + 14.0f;
-                const float minScrollForBottom = std::max(0.0f, rowBot - kContentSafeBottom);
-                const float comfyTop = std::max(0.0f, rowTop - (kTopBarH + 24.0f));
-                targetScrollY = (focusedRow == 0) ? minScrollForBottom : std::max(minScrollForBottom, comfyTop);
-            }
+            const float targetScrollY = exploreFocusZone_ == 3 && focusedRow > 0 ? focusedRow * cellH : 0.0f;
             gridScrollY_ = lerpf(gridScrollY_, targetScrollY, expSmoothAlpha(dt, 14.0f));
         }
 
         gridChipCount_ = 0;
-        const float clipTop = kTopBarH + 2.0f;
-        renderer_.pushScissor(0.0f, clipTop, SCREEN_W, SCREEN_H - clipTop - kBottomBarH);
 
         // --- Block 1: Plataformas (PS Vita, PSP, PS1, Ports) ---
-        const float pHdrDrawY = platHdrY - gridScrollY_;
-        const float pCardDrawY = platCardY - gridScrollY_;
-        if (pCardDrawY + platCardH + 12.0f >= clipTop) {
+        const float pHdrDrawY = kExplorePlatformHeaderY;
+        const float pCardDrawY = kExplorePlatformCardY;
+        {
             renderer_.drawText(I18n::tr("Plataformas", "Platforms"), kSidePad, pHdrDrawY,
                                FontWeight::Bold, 19.0f, Color::hex(0xffffff));
             const float pGap = 14.0f;
@@ -3661,83 +4063,23 @@ void PS5StoreUI::renderGridTabView(float dt) {
                 const float cx = kSidePad + i * (pW + pGap);
                 const bool selected = (explorePlatformIdx_ == i);
                 const bool focused = (exploreFocusZone_ == 0 && explorePlatFocusIdx_ == i);
-                platformCardRects_[i] = {cx, pCardDrawY, pW, platCardH};
+                platformCardRects_[i] = {cx, pCardDrawY, pW, kExplorePlatformCardHeight};
 
-                if (focused) {
-                    renderer_.drawPS5DoubleFocusRing(cx, pCardDrawY, pW, platCardH, 11.0f, renderer_.elapsedTime());
-                } else if (selected) {
-                    renderer_.drawRoundedRectOutline(cx - 2.0f, pCardDrawY - 2.0f, pW + 4.0f, platCardH + 4.0f,
-                                                     13.0f, 2.2f, Color::hex(0x38bdf8));
-                }
-                renderer_.drawRoundedRectGradientH(cx, pCardDrawY, pW, platCardH, 11.0f,
-                                                   Color::hex(kPlatformCards[i].c2),
-                                                   Color::hex(kPlatformCards[i].c1));
-                renderer_.drawAmbientGlow(cx + pW * 0.84f, pCardDrawY + platCardH * 0.30f, pW * 0.48f,
-                                          Color::hex(kPlatformCards[i].accent), 0.45f);
-                renderer_.drawGradientRectV(cx, pCardDrawY + platCardH * 0.32f, pW, platCardH * 0.68f,
-                                            Color::hex(0x04070e, 0.0f), Color::hex(0x04070e, 0.72f));
-
-                const char* pLbl = I18n::tr(kPlatformCards[i].labelEs, kPlatformCards[i].labelEn);
-                renderer_.drawText(pLbl, cx + 14.0f, pCardDrawY + 18.0f,
-                                   FontWeight::Bold, 19.0f, Color::hex(0xffffff));
-                if (selected) {
-                    renderer_.drawCircle(cx + pW - 18.0f, pCardDrawY + platCardH * 0.5f, 9.0f,
-                                         Color::hex(0x38bdf8, 0.95f), 16);
-                    renderer_.drawCheckIcon(cx + pW - 18.0f, pCardDrawY + platCardH * 0.5f, 10.5f,
-                                            Color::hex(0x070a10));
-                }
+                const auto& card = kPlatformCards[i];
+                renderCatalogCategoryCard(platformCardRects_[i], I18n::tr(card.labelEs, card.labelEn), "",
+                                          card.c1, card.c2, card.accent, selected, focused);
             }
-        } else {
-            for (int i = 0; i < kPlatformCardCount; ++i) platformCardRects_[i] = {};
         }
 
-        // --- Block 2: Géneros (Acción, Conducción, RPG, Plataformas, Indie, Aventura) ---
-        const float gHdrDrawY = genreHdrY - gridScrollY_;
-        const float gCardDrawY = genreCardY - gridScrollY_;
-        if (gCardDrawY + genreCardH + 12.0f >= clipTop) {
-            renderer_.drawText(I18n::tr("Géneros", "Genres"), kSidePad, gHdrDrawY,
-                               FontWeight::Bold, 19.0f, Color::hex(0xffffff));
-            const float gGap = 12.0f;
-            const float gW = (SCREEN_W - kSidePad * 2.0f - gGap * (kGenreCardCount - 1)) /
-                             static_cast<float>(kGenreCardCount);
-            for (int i = 0; i < kGenreCardCount; ++i) {
-                const float cx = kSidePad + i * (gW + gGap);
-                const bool selected = (exploreGenreIdx_ == i);
-                const bool focused = (exploreFocusZone_ == 1 && exploreGenreFocusIdx_ == i);
-                genreCardRects_[i] = {cx, gCardDrawY, gW, genreCardH};
-
-                if (focused) {
-                    renderer_.drawPS5DoubleFocusRing(cx, gCardDrawY, gW, genreCardH, 10.0f, renderer_.elapsedTime());
-                } else if (selected) {
-                    renderer_.drawRoundedRectOutline(cx - 2.0f, gCardDrawY - 2.0f, gW + 4.0f, genreCardH + 4.0f,
-                                                     12.0f, 2.2f, Color::hex(0x38bdf8));
-                }
-                renderer_.drawRoundedRectGradientH(cx, gCardDrawY, gW, genreCardH, 10.0f,
-                                                   Color::hex(kGenreCards[i].c2),
-                                                   Color::hex(kGenreCards[i].c1));
-                renderer_.drawAmbientGlow(cx + gW * 0.80f, gCardDrawY + genreCardH * 0.28f, gW * 0.58f,
-                                          Color::hex(kGenreCards[i].accent), 0.42f);
-                renderer_.drawGradientRectV(cx, gCardDrawY + genreCardH * 0.30f, gW, genreCardH * 0.70f,
-                                            Color::hex(0x04070e, 0.0f), Color::hex(0x04070e, 0.76f));
-
-                const char* gLbl = I18n::tr(kGenreCards[i].labelEs, kGenreCards[i].labelEn);
-                renderer_.drawTextTruncated(gLbl, cx + 10.0f, gCardDrawY + 20.0f, gW - 20.0f,
-                                            FontWeight::Bold, 15.5f, Color::hex(0xffffff));
-                if (selected) {
-                    renderer_.drawCircle(cx + gW - 14.0f, gCardDrawY + 14.0f, 7.5f,
-                                         Color::hex(0x38bdf8, 0.95f), 14);
-                    renderer_.drawCheckIcon(cx + gW - 14.0f, gCardDrawY + 14.0f, 9.0f,
-                                            Color::hex(0x070a10));
-                }
-            }
-        } else {
-            for (int i = 0; i < kGenreCardCount; ++i) genreCardRects_[i] = {};
-        }
+        renderer_.drawText(I18n::tr("Géneros", "Genres"), kSidePad, kExploreGenreHeaderY,
+                           FontWeight::Bold, 19.0f, Color::hex(0xffffff));
+        renderGenreRow(kExploreGenreCardY, exploreGenreScrollX_, exploreGenreIdx_,
+                       exploreFocusZone_ == 1 ? exploreGenreFocusIdx_ : -1, genreCardRects_);
 
         // --- Block 3: Results Header + Sort Pill + 5-Column Cover Grid ---
         sortPillRect_ = {};
-        const float rHdrDrawY = resHdrY - gridScrollY_;
-        if (rHdrDrawY + 28.0f >= clipTop && rHdrDrawY <= SCREEN_H - kBottomBarH) {
+        const float rHdrDrawY = kExploreResultsHeaderY;
+        {
             std::string resTitle = I18n::tr("Catálogo", "Catalog");
             if (explorePlatformIdx_ >= 0) {
                 resTitle += "  •  ";
@@ -3775,11 +4117,13 @@ void PS5StoreUI::renderGridTabView(float dt) {
             renderer_.drawLine(chevX - 4.0f, chevY - 2.0f, chevX, chevY + 2.5f, 1.7f, chevCol);
             renderer_.drawLine(chevX, chevY + 2.5f, chevX + 4.0f, chevY - 2.0f, 1.7f, chevCol);
 
-            std::string cntStr = std::to_string(gridItems_.size()) + I18n::tr(" títulos", " titles");
+            std::string cntStr = std::to_string(gridTotal_) + I18n::tr(" títulos", " titles");
             renderer_.drawText(cntStr, sortX - 14.0f, rHdrDrawY + 2.0f,
                                FontWeight::Medium, 14.5f, Color::hex(0x94a3b8), 1.0f);
         }
 
+        const float clipTop = kExploreHeaderBottom;
+        renderer_.pushScissor(0.0f, clipTop, SCREEN_W, SCREEN_H - clipTop - kBottomBarH);
         const float gridY0 = gridTop - gridScrollY_;
         if (gridItems_.empty()) {
             const float emptyY = gridY0 + 36.0f;
@@ -3822,10 +4166,12 @@ void PS5StoreUI::renderGridTabView(float dt) {
         return;
     }
 
-    // --- Ports & Utilities Tabs: Fixed Opaque Top Header + Strict Scissored Grid (28px+ clearance) ---
-    const float headerY = kTopBarH + 10.0f; // 88..116
-    const float headerBandBottom = 128.0f;  // Strict opaque header barrier
-    const float gridTop = 148.0f;           // 32px clearance below title & 20px below scissor line!
+    const bool isEmulators = activeTab_ == static_cast<int>(TopTab::Emulators);
+    const float headerY = kTopBarH + 10.0f;
+    const bool isPorts = isPortsTab();
+    const bool portGenreSelected = isPorts && portsGenreIdx_ >= 0;
+    const float headerBandBottom = isPorts ? kPortsHeaderBottom : (isEmulators ? kCategoryHeaderBottom : 128.0f);
+    const float gridTop = isPorts ? kPortsGridTop : (isEmulators ? kCategoryGridTop : 148.0f);
 
     if (!touchScrollControl_) {
         const int focusedRow = gridFocusIdx_ / cols;
@@ -3836,7 +4182,6 @@ void PS5StoreUI::renderGridTabView(float dt) {
         gridScrollY_ = lerpf(gridScrollY_, targetScrollY, expSmoothAlpha(dt, 14.0f));
     }
 
-    const bool isEmulators = (activeTab_ == static_cast<int>(TopTab::Emulators));
     const bool isTaihenMgr = (isUtilities && utilitiesSubFilter_ == 3);
     const bool isBackupsView = (isUtilities && utilitiesSubFilter_ == 4);
 
@@ -3846,6 +4191,9 @@ void PS5StoreUI::renderGridTabView(float dt) {
         renderTaihenManagerBody(headerBandBottom + 10.0f);
     } else if (isBackupsView) {
         renderPluginBackupsBody(headerBandBottom + 10.0f);
+    } else if (portGenreSelected && gridItems_.empty()) {
+        renderer_.drawText(I18n::tr("No hay resultados para este género.", "No results for this genre."),
+                           kSidePad, gridTop, FontWeight::Medium, 16.0f, Color::hex(0xe2e8f0));
     } else {
         const float gridY0 = gridTop - gridScrollY_;
 
@@ -3886,28 +4234,24 @@ void PS5StoreUI::renderGridTabView(float dt) {
     renderer_.drawRect(kSidePad, headerBandBottom - 1.0f, SCREEN_W - kSidePad * 2.0f, 1.0f,
                        Color::hex(0xffffff, 0.09f));
 
-    const char* title = isUtilities
+    const char* title = portGenreSelected
+        ? I18n::tr(kGenreCards[portsGenreIdx_].labelEs, kGenreCards[portsGenreIdx_].labelEn)
+        : isUtilities
         ? I18n::tr("Utilidades", "Utilities")
         : (isEmulators ? I18n::tr("Emuladores", "Emulators") : I18n::tr("Ports y Homebrew", "Ports & Homebrew"));
     renderer_.drawText(title, kSidePad, headerY, FontWeight::Bold, 21.0f, Color::hex(0xffffff));
 
-    const char* chipLabels[7] = {};
+    const char* chipLabels[std::size(kEmulatorFilters)] = {};
     int activeChip = 0;
     if (activeTab_ == static_cast<int>(TopTab::Ports)) {
-        gridChipCount_ = 3;
+        gridChipCount_ = kPortsChipCount + kGenreCardCount;
         chipLabels[0] = I18n::tr("Todos", "All");
         chipLabels[1] = "Ports";
         chipLabels[2] = "Homebrew";
-        activeChip = portsSubFilter_;
+        activeChip = portGenreSelected ? -1 : portsSubFilter_;
     } else if (isEmulators) {
-        gridChipCount_ = 7;
-        chipLabels[0] = I18n::tr("Emus", "Emus");
-        chipLabels[1] = "ROMs";
-        chipLabels[2] = "GBA";
-        chipLabels[3] = "SNES";
-        chipLabels[4] = "NES";
-        chipLabels[5] = "N64";
-        chipLabels[6] = "PSP";
+        gridChipCount_ = static_cast<int>(std::size(kEmulatorFilters));
+        for (int i = 0; i < gridChipCount_; ++i) chipLabels[i] = kEmulatorFilters[i].label;
         activeChip = emuSubFilter_;
     } else {
         gridChipCount_ = 5;
@@ -3918,6 +4262,8 @@ void PS5StoreUI::renderGridTabView(float dt) {
         chipLabels[4] = "Backups";
         activeChip = utilitiesSubFilter_;
     }
+
+    gridToolbarIdx_ = std::min(gridToolbarIdx_, gridChipCount_);
 
     // Sort pill anchored at top-right of grid header bar
     const bool sortFoc = (gridToolbarFocused_ && gridToolbarIdx_ == gridChipCount_);
@@ -3941,14 +4287,29 @@ void PS5StoreUI::renderGridTabView(float dt) {
     renderer_.drawLine(chevX - 4.0f, chevY - 2.0f, chevX, chevY + 2.5f, 1.7f, chevCol);
     renderer_.drawLine(chevX, chevY + 2.5f, chevX + 4.0f, chevY - 2.0f, 1.7f, chevCol);
 
+    if (isEmulators) {
+        const float gap = 9.0f;
+        const float width = (SCREEN_W - 2.0f * kSidePad - gap * (gridChipCount_ - 1)) / gridChipCount_;
+        for (int i = 0; i < gridChipCount_; ++i) {
+            const auto& card = kEmulatorFilters[i];
+            auto& rect = gridChipRects_[i];
+            rect = {kSidePad + i * (width + gap), kCategoryCardY, width, kCategoryCardHeight};
+            const char* label = (i == 0) ? I18n::tr("Emuladores", "Emulators") : card.label;
+            renderCatalogCategoryCard(rect, label, card.emulator, card.color, 0x0b1325, card.accent,
+                                      i == activeChip, gridToolbarFocused_ && gridToolbarIdx_ == i);
+        }
+        return;
+    }
+
+    const int pillCount = isPorts ? kPortsChipCount : gridChipCount_;
     float totalChipsW = 0.0f;
-    float chipWidths[7] = {};
-    for (int i = 0; i < gridChipCount_; ++i) {
+    float chipWidths[std::size(kEmulatorFilters)] = {};
+    for (int i = 0; i < pillCount; ++i) {
         chipWidths[i] = renderer_.measureText(chipLabels[i], FontWeight::Medium, 12.5f) + 18.0f;
         totalChipsW += chipWidths[i] + 6.0f;
     }
     float chipX = sortX - 10.0f - totalChipsW + 6.0f;
-    for (int i = 0; i < gridChipCount_; ++i) {
+    for (int i = 0; i < pillCount; ++i) {
         const bool act = (i == activeChip);
         const bool foc = (gridToolbarFocused_ && gridToolbarIdx_ == i);
         if (foc) {
@@ -3961,6 +4322,15 @@ void PS5StoreUI::renderGridTabView(float dt) {
                            (act || foc) ? Color::hex(0x070a10) : Color::hex(0xe2e8f0), 0.5f);
         gridChipRects_[i] = {chipX, headerY - 2.0f, chipWidths[i], 32.0f};
         chipX += chipWidths[i] + 6.0f;
+    }
+
+    if (isPorts) {
+        renderer_.drawText(I18n::tr("Géneros", "Genres"), kSidePad, kPortsGenreCardY - 24.0f,
+                           FontWeight::Bold, 16.0f, Color::hex(0xffffff));
+        const int focused = gridToolbarFocused_ && gridToolbarIdx_ < gridChipCount_
+            ? gridToolbarIdx_ - kPortsChipCount : -1;
+        renderGenreRow(kPortsGenreCardY, portsGenreScrollX_, portGenreSelected ? portsGenreIdx_ : -1,
+                       focused, gridChipRects_ + kPortsChipCount);
     }
 }
 
@@ -4024,7 +4394,7 @@ void PS5StoreUI::renderGameHubView(float dt) {
     const std::string srcMeta = std::string(I18n::tr("Fuente: ", "Catalog source: ")) + srcName;
     const std::string idPill = !hubEntry_.titleId.empty() ? hubEntry_.titleId : hubEntry_.pluginFilename;
 
-    ItemReviewsData rev = reviews_.getCachedReviews(hubEntry_.id);
+    ItemReviewsData rev = reviews_.getCachedReviews(hubEntry_.id, reviewsLangFilter_, 3);
     DownloadTaskInfo dlInfo;
     const bool hasTask = bgdl_.findTaskForGame(hubEntry_.id, dlInfo);
     const bool isDownloading = hasTask && dlInfo.state != TaskState::Completed && dlInfo.state != TaskState::Failed;
@@ -4040,18 +4410,6 @@ void PS5StoreUI::renderGameHubView(float dt) {
     hubUninstallRect_ = {};
     hubProgRect_ = {};
     hubMediaCardRects_.clear();
-    hubHasMissingInstallablePlugin_ = false;
-    std::string firstMissingPlugin;
-    for (const auto& req : hubEntry_.requiredPlugins) {
-        if (!PluginInstaller::isPluginActiveInSet(activeConfigPlugins_, req)) {
-            CatalogEntry tmpPlug;
-            if (catalogs_.findPluginByFilename(req, tmpPlug)) {
-                hubHasMissingInstallablePlugin_ = true;
-                if (firstMissingPlugin.empty()) firstMissingPlugin = req;
-            }
-        }
-    }
-
     // ==================== SCROLLABLE 5-SECTION PS5 STORE CONTENT ====================
     renderer_.pushScissor(0.0f, kHeaderH, SCREEN_W, SCREEN_H - kHeaderH);
 
@@ -4108,11 +4466,14 @@ void PS5StoreUI::renderGameHubView(float dt) {
         // Action Row (Play Now / Download + Heart Favorites pill + ••• circular button)
         const float actY = s1Y + 158.0f;
         std::string ctaText = I18n::tr("Descargar", "Download");
-        if (isConfirming) {
-            ctaText = isPlugin ? I18n::tr("Instalando...", "Installing...") : I18n::tr("En cola", "Queued");
-        } else if (isDownloading) {
-            ctaText = (dlInfo.state == TaskState::Queued)
-                ? I18n::tr("En cola", "Queued") : I18n::tr("Descargando...", "Downloading...");
+        if (isDownloading) {
+            switch (dlInfo.state) {
+                case TaskState::Queued: ctaText = I18n::tr("En cola", "Queued"); break;
+                case TaskState::Preparing: ctaText = I18n::tr("Preparando…", "Preparing…"); break;
+                case TaskState::ExtractingData: ctaText = I18n::tr("Extrayendo…", "Extracting…"); break;
+                case TaskState::InstallingLiveArea: ctaText = I18n::tr("Instalando…", "Installing…"); break;
+                default: ctaText = I18n::tr("Descargando…", "Downloading…"); break;
+            }
         } else if (hubEntry_.hasUpdate) {
             ctaText = std::string(I18n::tr("Actualizar a v", "Update to v")) + hubEntry_.version;
         } else if (canPlayNow) {
@@ -4143,7 +4504,7 @@ void PS5StoreUI::renderGameHubView(float dt) {
                                                Color::hex(0x059669, alpha), Color::hex(0x10b981, alpha));
             renderer_.drawText(ctaText, drawCtaX + drawCtaW * 0.5f, drawCtaY + (drawCtaH - 18.0f) * 0.5f,
                                FontWeight::Bold, 18.0f, Color::hex(0xffffff, alpha), 0.5f);
-        } else if (isConfirming || hubEntry_.hasUpdate) {
+        } else if (isDownloading || isConfirming || hubEntry_.hasUpdate) {
             renderer_.drawRoundedRectGradientH(drawCtaX, drawCtaY, drawCtaW, drawCtaH, drawCtaH * 0.5f,
                                                Color::hex(0x0070d1, alpha), Color::hex(0x38bdf8, alpha));
             renderer_.drawText(ctaText, drawCtaX + drawCtaW * 0.5f, drawCtaY + (drawCtaH - 18.0f) * 0.5f,
@@ -4345,24 +4706,14 @@ void PS5StoreUI::renderGameHubView(float dt) {
 
         // Position 0: ALWAYS Official YouTube Trailer card (Live SceAvPlayer H.264 stream inside VitaGL, with thumbnail/search fallback!)
         {
-            // If TrailerManager finished resolving a videoId while VideoTrailerPlayer had none, start playback now
-            if (!hubTrailerVideoId_.empty() && !hubVideoStartedForId_ &&
-                videoTrailer_.state() == VideoTrailerState::Unavailable) {
-                hubVideoStartedForId_ = true;
-                videoTrailer_.startForGame(hubEntry_.id, hubEntry_.title, hubEntry_.platformTag(), hubTrailerVideoId_);
-            }
-            videoTrailer_.setAudioEnabled(hubTrailerFullscreen_);
-            bgm_.setSuppressed(hubTrailerFullscreen_);
-            videoTrailer_.updateOnRenderThread();
-
             UiRect r{mx, cardY, cardW, cardH};
             hubMediaCardRects_.push_back(r);
             hubTrailerRect_ = r;
             const bool foc = (hubSectionIdx_ == 1 && hubMediaFocusIdx_ == 0);
             if (foc) renderer_.drawPS5FocusRing(mx, cardY, cardW, cardH, 12.0f, renderer_.elapsedTime());
 
-            const bool liveVideo = videoTrailer_.hasFrame();
-            const bool hasVid = !hubTrailerVideoId_.empty() || !videoTrailer_.activeVideoId().empty();
+            const bool liveVideo = hubTrailerFullscreen_ && videoTrailer_.hasFrame();
+            const bool hasVid = !hubTrailerVideoId_.empty();
             const VideoTrailerState vst = videoTrailer_.state();
 
             if (liveVideo) {
@@ -4379,8 +4730,8 @@ void PS5StoreUI::renderGameHubView(float dt) {
                                    FontWeight::Bold, 10.5f, Color::hex(0xffffff, alpha), 0.5f);
             } else {
                 GLuint ytTex = hasVid
-                    ? textures_.requestTexture("yt_" + (!hubTrailerVideoId_.empty() ? hubTrailerVideoId_ : videoTrailer_.activeVideoId()),
-                                               TrailerManager::thumbnailUrl(!hubTrailerVideoId_.empty() ? hubTrailerVideoId_ : videoTrailer_.activeVideoId()), false)
+                    ? textures_.requestTexture("yt_" + hubTrailerVideoId_,
+                                               TrailerManager::thumbnailUrl(hubTrailerVideoId_), false)
                     : coverTex;
                 if (ytTex != 0) renderer_.drawRoundedImage(ytTex, mx, cardY, cardW, cardH, 12.0f, {1, 1, 1, alpha});
                 else renderer_.drawRoundedRect(mx, cardY, cardW, cardH, 12.0f, Color::hex(0x111827, 0.92f * alpha));
@@ -4446,7 +4797,7 @@ void PS5StoreUI::renderGameHubView(float dt) {
         std::string plugNote = hubEntry_.requiredPlugins.empty()
             ? hubEntry_.requirements
             : (hubHasMissingInstallablePlugin_
-                   ? (std::string(I18n::tr("Falta: ", "Missing: ")) + firstMissingPlugin + I18n::tr(" (pulsa × para instalar)", " (press × to install)"))
+                   ? (std::string(I18n::tr("Falta: ", "Missing: ")) + hubFirstMissingPlugin_ + I18n::tr(" (pulsa × para instalar)", " (press × to install)"))
                    : I18n::tr("Todos los plugins requeridos están activos.", "All required plugins are active."));
 
         NewsCard ncards[3] = {
@@ -4877,8 +5228,8 @@ void PS5StoreUI::renderSearchOverlay() {
     renderer_.drawText(I18n::tr("Cancelar", "Cancel"), 848.0f, 34.0f, FontWeight::Medium, 15.0f, Color::hex(0xffffff));
 
     std::string stLine = searchQuery_.empty()
-        ? (std::to_string(searchResults_.size()) + I18n::tr(" títulos • △ Teclado • R1 Ordenar", " titles • △ Keyboard • R1 Sort"))
-        : (std::to_string(searchResults_.size()) + I18n::tr(" resultados para \"", " results for \"") + searchQuery_ + "\"");
+        ? (std::to_string(searchTotal_) + I18n::tr(" títulos • △ Teclado • R1 Ordenar", " titles • △ Keyboard • R1 Sort"))
+        : (std::to_string(searchTotal_) + I18n::tr(" resultados para \"", " results for \"") + searchQuery_ + "\"");
     renderer_.drawText(stLine, kSidePad, 78.0f, FontWeight::Regular, 14.0f, Color::hex(0x94a3b8));
 
     // Interactive Sort pill in Search overlay (top-right, D-Pad Up, R1, or Touch)
@@ -5804,7 +6155,7 @@ void PS5StoreUI::renderReviewsModal() {
     renderer_.drawRoundedRect(mx, my, mw, mh, 18.0f, Color::hex(0x0f172a, 0.98f * rAlpha));
     renderer_.drawRoundedRectOutline(mx, my, mw, mh, 18.0f, 1.5f, Color::hex(0x38bdf8, 0.45f * rAlpha));
 
-    ItemReviewsData rev = reviews_.getCachedReviews(hubEntry_.id);
+    ItemReviewsData rev = reviews_.getCachedReviews(hubEntry_.id, reviewsLangFilter_, 4);
     std::string hdr = hubEntry_.title + " — " + I18n::tr("Valoraciones", "Reviews");
     renderer_.drawTextTruncated(hdr, mx + 22.0f, my + 16.0f, mw - 180.0f,
                                 FontWeight::Bold, 20.0f, Color::hex(0xffffff));
@@ -5829,9 +6180,10 @@ void PS5StoreUI::renderReviewsModal() {
                            mx + 126.0f, my + 48.0f, FontWeight::Bold, 14.5f, Color::hex(0x94a3b8));
     }
 
-    const char* langLbl = reviewsOnlyMyLang_
-        ? I18n::tr("Solo mi idioma", "My language only")
-        : I18n::tr("Todos los idiomas", "All languages");
+    const char* langLbl = I18n::tr("Todos los idiomas", "All languages");
+    if (reviewsLangFilter_ == "es") langLbl = I18n::tr("Español", "Spanish");
+    if (reviewsLangFilter_ == "en") langLbl = I18n::tr("Inglés", "English");
+    if (reviewsLangFilter_ == "fr") langLbl = I18n::tr("Francés", "French");
     const float lw = renderer_.measureText(langLbl, FontWeight::Bold, 12.0f) + 24.0f;
     reviewLangToggleRect_ = {mx + mw - lw - 20.0f, my + 46.0f, lw, 26.0f};
     renderer_.drawRoundedRect(reviewLangToggleRect_.x, reviewLangToggleRect_.y, lw, 26.0f, 13.0f,

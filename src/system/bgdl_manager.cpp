@@ -1,6 +1,8 @@
 #include "system/bgdl_manager.hpp"
 #include "common/logger.hpp"
+#include "common/native_bgdl.h"
 #include "common/vita_minizip64.h"
+#include "common/vita_zip_install.h"
 #include "system/boot_log.hpp"
 #include "system/head_template.hpp"
 #include "system/i18n.hpp"
@@ -77,90 +79,6 @@ static const uint8_t kZrifDict[1024] = {
     45,80,67,83,65,48,48,48,45,80,67,83,66,48,48,48,
     0,1,0,1,0,1,0,2,239,205,171,137,103,69,35,1
 };
-
-// Native SceShellSvc IPMI SceDownload structs (aligned with PKGj / PSVitaAlive)
-struct IpmiDownloadParam {
-    int type[2];
-    char unk_0x08[0x68];
-    char url[0x800];
-    char icon_path[0x100];
-    char title[0x33A];
-    char license_path[0x100];
-    char unk_0xDAA[0x16];
-};
-
-struct SceIpmiDownloadParam {
-    union {
-        struct {
-            uint32_t* ptr_to_dc0_ptr;
-            uint32_t* ptr_to_2e0_ptr;
-            uint32_t unk_1;
-            uint32_t unk_2;
-            uint32_t unk_3;
-            IpmiDownloadParam* addr_DC0;
-            uint32_t sizeDC0;
-        } init;
-        struct {
-            int32_t* result;
-            uint32_t unk_2;
-            uint32_t unk_3;
-            uint32_t unk_4;
-            uint32_t unk_5;
-            uint32_t unk_6;
-            uint32_t unk_7;
-        } state;
-    };
-    void* addr_2E0;
-    uint32_t size2E0;
-    uint32_t unk_4;
-    uint32_t* pBgdlId;
-    uint32_t unk_5;
-    int32_t* result;
-    uint32_t unk_4_2;
-    uint32_t shell_func_8;
-};
-
-struct ShellSvcInitStruct {
-    uint32_t unk_0;
-    char name[0x10];
-    void* unk_ptr;
-    uint32_t unk_1;
-    uint32_t size1;
-    uint32_t size2;
-    uint32_t unk_2;
-    uint32_t unk_3;
-    uint32_t unk_4;
-    uint32_t unk_5;
-    char padding[0x84];
-    uint32_t unk_7;
-    uint32_t unk_8;
-    void* unk_ptr_2;
-    char padding2[0x88];
-};
-
-struct SceDownloadClassHeader {
-    uint32_t unk0;
-    uint32_t unk1;
-    uint32_t unk2;
-    uint32_t** func_table;
-    uint32_t unk3;
-    uint32_t* bufC4;
-    uint32_t* buf10000;
-};
-
-using SceDownloadInitFn = int (*)(uint32_t**, void*, int, ShellSvcInitStruct*, int);
-using SceDownloadChangeStateFn = int (*)(uint32_t**, int, void*, int, SceIpmiDownloadParam);
-
-struct SceDownloadClass {
-    ShellSvcInitStruct init_header;
-    SceDownloadClassHeader* class_header;
-    SceDownloadInitFn init;
-    SceDownloadChangeStateFn change_state;
-};
-
-static int (*SceIpmi_4E255C31)(const char* name, int unk) = nullptr;
-static int (*SceIpmi_B282B430)(uint32_t*** func_table, const char* name,
-                               SceDownloadClassHeader* class_header, uint32_t* buf10000) = nullptr;
 
 void makeDirsRecursive(const std::string& path) {
     std::string cur;
@@ -411,8 +329,9 @@ bool downloadCoverBytes(const std::string& url, std::vector<uint8_t>& outBytes) 
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, wrCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outBytes);
@@ -731,6 +650,8 @@ bool BgdlManager::probeDaemonProxyHandshake() {
             std::memset(resp, 0, sizeof(resp));
             int n = sceNetRecv(sock, resp, sizeof(resp) - 1, 0);
             if (n > 0 && std::strstr(resp, "X-PSVitaHub-Daemon: 1") != nullptr) {
+                const char* version = std::strstr(resp, "X-PSVitaHub-Daemon-Ver:");
+                if (version) connectedDaemonVersion_ = std::atoi(version + sizeof("X-PSVitaHub-Daemon-Ver:") - 1);
                 ok = true;
             }
         }
@@ -883,14 +804,12 @@ void BgdlManager::shutdown() {
         proxyListenSock_ = -1;
     }
     if (proxyThreadId_ >= 0) {
-        SceUInt timeout = 1500000;
-        sceKernelWaitThreadEnd(proxyThreadId_, nullptr, &timeout);
+        sceKernelWaitThreadEnd(proxyThreadId_, nullptr, nullptr);
         sceKernelDeleteThread(proxyThreadId_);
         proxyThreadId_ = -1;
     }
     if (workerThreadId_ >= 0) {
-        SceUInt timeout = 2000000;
-        sceKernelWaitThreadEnd(workerThreadId_, nullptr, &timeout);
+        sceKernelWaitThreadEnd(workerThreadId_, nullptr, nullptr);
         sceKernelDeleteThread(workerThreadId_);
         workerThreadId_ = -1;
     }
@@ -979,24 +898,19 @@ void BgdlManager::refreshInstalledCache() {
     scanDir("ux0:pspemu/ISO", psp, true);
     scanDir("ux0:data", dataDirs, false);
 
-    // Read APP_VER once from each installed ux0:app/<TITLE_ID>/sce_sys/param.sfo into RAM cache
+    // A native patch can carry the effective version separately from the base app.
     std::vector<uint8_t> sfoBuf;
     for (const auto& tid : apps) {
-        const std::string sfoPath = "ux0:app/" + tid + "/sce_sys/param.sfo";
-        SceUID fd = sceIoOpen(sfoPath.c_str(), SCE_O_RDONLY, 0);
-        if (fd < 0) continue;
-        SceIoStat st{};
-        if (sceIoGetstat(sfoPath.c_str(), &st) >= 0 && st.st_size >= 0x14 && st.st_size <= 64 * 1024) {
-            sfoBuf.resize(static_cast<size_t>(st.st_size));
-            int rd = sceIoRead(fd, sfoBuf.data(), static_cast<SceSize>(sfoBuf.size()));
-            if (rd == static_cast<int>(sfoBuf.size())) {
-                std::string ver;
-                if (readSfoString(sfoBuf, "APP_VER", ver) || readSfoString(sfoBuf, "VERSION", ver)) {
-                    appVersions[tid] = ver;
-                }
+        for (const char* root : {"ux0:patch/", "ux0:app/"}) {
+            const std::string path = root + tid + "/sce_sys/param.sfo";
+            std::string version;
+            if (readWholeFileSmall(path, sfoBuf, 64 * 1024) &&
+                (readSfoString(sfoBuf, "APP_VER", version) || readSfoString(sfoBuf, "VERSION", version)) &&
+                !version.empty()) {
+                appVersions[tid] = version;
+                break;
             }
         }
-        sceIoClose(fd);
     }
 
     // Scan installed taiHEN plugins on ur0:tai and ux0:tai once into RAM cache
@@ -1105,71 +1019,9 @@ bool BgdlManager::isTitleInstalled(const CatalogEntry& entry) {
 }
 
 bool BgdlManager::initNativeShellDownload() {
-    if (nativeBgdlReady_ && nativeDownloadClass_) return true;
-
-    static const char* kPaths[] = {
-        "vs0:sys/external/libshellsvc.suprx",
-        "vs0:/sys/external/libshellsvc.suprx"
-    };
-    for (const char* p : kPaths) {
-        if (sceKernelLoadStartModule(p, 0, nullptr, 0, nullptr, nullptr) >= 0) break;
-    }
-
-    int r1 = taiGetModuleExportFunc("SceShellSvc", 0xF4E34EDB, 0x4E255C31,
-                                    reinterpret_cast<uintptr_t*>(&SceIpmi_4E255C31));
-    int r2 = taiGetModuleExportFunc("SceShellSvc", 0xF4E34EDB, 0xB282B430,
-                                    reinterpret_cast<uintptr_t*>(&SceIpmi_B282B430));
-    if (r1 < 0 || r2 < 0 || !SceIpmi_4E255C31 || !SceIpmi_B282B430) {
-        return false;
-    }
-
-    auto* cls = new SceDownloadClass();
-    std::memset(cls, 0, sizeof(*cls));
-    std::strncpy(cls->init_header.name, "SceDownload", sizeof(cls->init_header.name) - 1);
-    cls->init_header.unk_1 = 1;
-    cls->init_header.size1 = 0x1E00;
-    cls->init_header.size2 = 0x1E00;
-    cls->init_header.unk_2 = 1;
-    cls->init_header.unk_3 = 0x0F00;
-    cls->init_header.unk_4 = 0x0F00;
-    cls->init_header.unk_5 = 1;
-    cls->init_header.unk_7 = 2;
-    cls->init_header.unk_8 = static_cast<uint32_t>(-1);
-
-    int res = SceIpmi_4E255C31(cls->init_header.name, 0x1E00);
-    if (res != 0xC4) {
-        delete cls;
-        return false;
-    }
-
-    cls->class_header = new SceDownloadClassHeader();
-    cls->class_header->bufC4 = reinterpret_cast<uint32_t*>(new char[static_cast<size_t>(res)]());
-    cls->class_header->buf10000 = reinterpret_cast<uint32_t*>(new char[0x1000]());
-
-    res = SceIpmi_B282B430(&cls->class_header->func_table, cls->init_header.name,
-                           cls->class_header, cls->class_header->buf10000);
-    if (res != 0 || !cls->class_header->func_table || !*cls->class_header->func_table) {
-        delete[] reinterpret_cast<char*>(cls->class_header->bufC4);
-        delete[] reinterpret_cast<char*>(cls->class_header->buf10000);
-        delete cls->class_header;
-        delete cls;
-        return false;
-    }
-
-    cls->init = reinterpret_cast<SceDownloadInitFn>((*cls->class_header->func_table)[1]);
-    cls->change_state = reinterpret_cast<SceDownloadChangeStateFn>((*cls->class_header->func_table)[5]);
-    res = cls->init(cls->class_header->func_table, *cls->class_header->func_table, 0x14, &cls->init_header, 2);
-    if (res != 0) {
-        delete[] reinterpret_cast<char*>(cls->class_header->bufC4);
-        delete[] reinterpret_cast<char*>(cls->class_header->buf10000);
-        delete cls->class_header;
-        delete cls;
-        return false;
-    }
-
-    nativeDownloadClass_ = cls;
-    nativeBgdlReady_ = true;
-    return true;
+    if (!nativeDownloadClass_) nativeDownloadClass_ = native_bgdl_open(1);
+    nativeBgdlReady_ = nativeDownloadClass_ != nullptr;
+    return nativeBgdlReady_;
 }
 
 bool BgdlManager::enqueueNativeBgdl(const std::string& title,
@@ -1180,73 +1032,39 @@ bool BgdlManager::enqueueNativeBgdl(const std::string& title,
                                     uint32_t& outBgdlId,
                                     std::string& outErr) {
     outBgdlId = 0;
-    if (!initNativeShellDownload() || !nativeDownloadClass_) {
+    if (!initNativeShellDownload()) {
         outErr = "BGDL nativo no disponible";
         return false;
     }
-
-    auto* cls = static_cast<SceDownloadClass*>(nativeDownloadClass_);
-    int32_t result = 0;
-    int32_t bgdlid = 1;
-
-    SceIpmiDownloadParam params{};
-    params.init.ptr_to_dc0_ptr = reinterpret_cast<uint32_t*>(&params.init.addr_DC0);
-    params.init.ptr_to_2e0_ptr = reinterpret_cast<uint32_t*>(&params.addr_2E0);
-    params.init.unk_1 = 2;
-    params.init.unk_2 = static_cast<uint32_t>(-1);
-    params.init.sizeDC0 = 0xDC0;
-
-    std::vector<uint8_t> bufDc0(params.init.sizeDC0, 0);
-    params.init.addr_DC0 = reinterpret_cast<IpmiDownloadParam*>(bufDc0.data());
-
-    params.size2E0 = 0x2E0;
-    std::vector<uint8_t> buf2e0(params.size2E0, 0);
-    params.addr_2E0 = buf2e0.data();
-
-    params.pBgdlId = reinterpret_cast<uint32_t*>(&bgdlid);
-    params.unk_5 = 4;
-    params.result = &result;
-    params.shell_func_8 = (*cls->class_header->func_table)[8];
-
-    std::strncpy(params.init.addr_DC0->url, url.c_str(), sizeof(params.init.addr_DC0->url) - 1);
-    if (!rifPath.empty()) {
-        std::strncpy(params.init.addr_DC0->license_path, rifPath.c_str(),
-                     sizeof(params.init.addr_DC0->license_path) - 1);
-    }
-    std::strncpy(params.init.addr_DC0->title, title.c_str(), sizeof(params.init.addr_DC0->title) - 1);
-    const std::string effectiveIcon = (!iconPath.empty() && pathExists(iconPath))
-        ? iconPath
-        : std::string("ux0:bgdl/icon0.png");
-    std::strncpy(params.init.addr_DC0->icon_path, effectiveIcon.c_str(),
-                 sizeof(params.init.addr_DC0->icon_path) - 1);
-    params.init.addr_DC0->type[0] = params.init.addr_DC0->type[1] = bgdlType;
-
-    int res = cls->change_state(cls->class_header->func_table, 0x12340012,
-                                params.init.ptr_to_dc0_ptr, 1, params);
-    log_debug("APP", "SceDownload IPMI start(0x12340012): type=0x%02X title='%s' icon='%s' url='%s' rif='%s' -> res=0x%08X result=0x%08X bgdlid=%d",
-              bgdlType, title.c_str(), effectiveIcon.c_str(), url.c_str(), rifPath.c_str(),
-              static_cast<unsigned>(res), static_cast<unsigned>(result), static_cast<int>(bgdlid));
-    if (res < 0 || result < 0 || bgdlid < 0) {
-        outErr = "SceDownload start rechazado";
+    const std::string effectiveIcon = !iconPath.empty() && pathExists(iconPath) ? iconPath : "ux0:bgdl/icon0.png";
+    int result = 0;
+    int rc = native_bgdl_enqueue(static_cast<NativeBgdlClient*>(nativeDownloadClass_), title.c_str(),
+                                 url.c_str(), rifPath.empty() ? nullptr : rifPath.c_str(),
+                                 effectiveIcon.c_str(), bgdlType, &outBgdlId, &result);
+    log_debug("APP", "SceDownload enqueue: type=0x%02X title='%s' res=0x%08X result=0x%08X id=%u",
+              bgdlType, title.c_str(), static_cast<unsigned>(rc), static_cast<unsigned>(result),
+              static_cast<unsigned>(outBgdlId));
+    if (rc < 0) {
+        outBgdlId = 0;
+        outErr = "SceDownload rechazó la tarea";
         return false;
     }
-
-    result = 0;
-    std::memset(&params, 0, sizeof(params));
-    params.state.result = &result;
-    params.state.unk_4 = 1;
-    params.state.unk_7 = 0x00000A0A;
-
-    res = cls->change_state(cls->class_header->func_table, 0x12340007, nullptr, 0, params);
-    log_debug("APP", "SceDownload IPMI commit(0x12340007): bgdlid=%d -> res=0x%08X result=0x%08X",
-              static_cast<int>(bgdlid), static_cast<unsigned>(res), static_cast<unsigned>(result));
-    if (res < 0 || result < 0) {
-        outErr = "SceDownload commit falló";
-        return false;
-    }
-
-    outBgdlId = static_cast<uint32_t>(bgdlid);
     return true;
+}
+
+std::string BgdlManager::prepareNativeRif(const std::string& zrif, const std::string& contentId,
+                                         const std::string& titleId, bool pspOrPs1) {
+    std::vector<uint8_t> bytes;
+    std::string error;
+    bool valid = !zrif.empty() && decodeZrifToBytes(zrif, bytes, error);
+    if (!valid && pspOrPs1) {
+        const std::string cid = contentId.empty()
+            ? "EP9000-" + (titleId.size() == 9 ? titleId : "PSVITAHUB") + "_00-0000000000000000"
+            : contentId;
+        valid = createSyntheticPspRif(cid, bytes);
+    }
+    if (!valid || !writeWholeFile(kBgdlRifPath, bytes.data(), bytes.size())) return {};
+    return kBgdlRifPath;
 }
 
 bool BgdlManager::lookupZrif(const std::string& contentId, const std::string& titleId, std::string& outZrif) {
@@ -1541,8 +1359,9 @@ bool BgdlManager::resolveUpstreamMetadata(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, probeHdrCb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &pctx);
 
@@ -1586,8 +1405,9 @@ bool BgdlManager::resolveUpstreamMetadata(const std::string& url,
             curl_easy_setopt(hc, CURLOPT_URL, outEffectiveUrl.c_str());
             curl_easy_setopt(hc, CURLOPT_USERAGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
             curl_easy_setopt(hc, CURLOPT_FOLLOWLOCATION, 1L);
-            curl_easy_setopt(hc, CURLOPT_SSL_VERIFYPEER, 0L);
-            curl_easy_setopt(hc, CURLOPT_SSL_VERIFYHOST, 0L);
+            curl_easy_setopt(hc, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+            curl_easy_setopt(hc, CURLOPT_SSL_VERIFYPEER, 1L);
+            curl_easy_setopt(hc, CURLOPT_SSL_VERIFYHOST, 2L);
             curl_easy_setopt(hc, CURLOPT_NOSIGNAL, 1L);
             curl_easy_setopt(hc, CURLOPT_CONNECTTIMEOUT, 8L);
             curl_easy_setopt(hc, CURLOPT_TIMEOUT, 12L);
@@ -1643,8 +1463,9 @@ bool BgdlManager::resolveUpstreamMetadata(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, probeHdrCb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &pctx);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, abortAfterHeadersWrCb);
@@ -1853,8 +1674,9 @@ void BgdlManager::handleProxyClient(int clientSock) {
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 131072L);
     curl_easy_setopt(curl, CURLOPT_TCP_NODELAY, 1L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
@@ -2031,11 +1853,24 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
     {
         VitaLockGuard lock(mutex_);
         for (const auto& t : managedTasks_) {
-            if (t.id == entry.id && t.state != TaskState::Completed && t.state != TaskState::Failed) {
+            if (t.id == entry.id && t.state != TaskState::Completed && t.state != TaskState::Failed && t.state != TaskState::Preparing) {
                 outToastMessage = entry.title + " ya está en cola";
                 return false;
             }
         }
+    }
+
+    // A task already owned by the daemon keeps its partial file until it finishes.
+    auto isOwnedDownloadActive = [](const std::string& id) {
+        queue::QueueRecord rec;
+        return queue::readRecordFile(queue::recordPath(id), rec) && queue::isAutoDownload(rec.kind) &&
+               rec.status != "completed" && rec.status != "failed";
+    };
+    if (isOwnedDownloadActive(entry.id) ||
+        (mode == DownloadMode::FullPackage && !entry.dataFilesUrl.empty() &&
+         isOwnedDownloadActive(entry.id + "_data"))) {
+        outToastMessage = "La descarga ya está en la cola de PS Vita Hub";
+        return false;
     }
 
     // Resolve zRIF once if needed (shared by direct BGDL and daemon queue JSON)
@@ -2047,14 +1882,6 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
     }
     if (zrif.empty() && looksLikePkg(entry.primaryUrl)) {
         lookupZrif(entry.contentId, entry.titleId, zrif);
-    }
-
-    // Clear any prior cancel tombstone for this game/task before re-queuing
-    {
-        VitaLockGuard lock(mutex_);
-        cancelledIds_.erase(entry.id);
-        cancelledIds_.erase(queue::sanitizeId(entry.id));
-        cancelledIds_.erase(queue::sanitizeId(entry.id + "_data"));
     }
 
     // Ensure local HTTP/1.1 Range TLS proxy is bound right now
@@ -2069,8 +1896,7 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
               entry.id.c_str(), hasCustomCoverIcon ? 1 : 0,
               static_cast<unsigned>(preparedIconPng.size()), stagedIconPath.c_str());
 
-    // Unified 100% native ux0:bgdl/t/ pipeline for ALL categories (PS Vita, Ports, Homebrew, PSP, PS1).
-    // ZERO in-app libcurl download fallback — every download is injected into Sony's SceDownload notification bar.
+    // New downloads belong to the native LiveArea queue.
     auto enqueueViaBgdl = [&](const std::string& taskId,
                               const std::string& displayTitle,
                               const std::string& kind,
@@ -2132,35 +1958,10 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
             }
         }
 
-        // Pre-update cleanup for installed TITLE_IDs (e.g. Super Mario Galaxy):
-        // remove stale ux0:bgdl/t/<id> & ux0:data/PSVitaHub/tmp/<id> folders to prevent ScePromoterUtil conflicts
-        if (entry.isInstalled && !entry.titleId.empty()) {
-            std::string tmpDir = std::string("ux0:data/PSVitaHub/tmp/") + queue::sanitizeId(entry.id);
-            removeTreeRecursive(tmpDir);
-            SceUID dfd = sceIoDopen("ux0:bgdl/t");
-            if (dfd >= 0) {
-                SceIoDirent dent{};
-                while (sceIoDread(dfd, &dent) > 0) {
-                    if (dent.d_name[0] == '.') continue;
-                    std::string fpath = std::string("ux0:bgdl/t/") + dent.d_name;
-                    std::string pdb = fpath + "/d0.pdb";
-                    SceUID pfd = sceIoOpen(pdb.c_str(), SCE_O_RDONLY, 0);
-                    if (pfd >= 0) {
-                        char pbuf[1024];
-                        int pn = sceIoRead(pfd, pbuf, sizeof(pbuf) - 1);
-                        sceIoClose(pfd);
-                        if (pn > 0) {
-                            std::string content(pbuf, static_cast<size_t>(pn));
-                            if (content.find(entry.titleId) != std::string::npos) {
-                                removeTreeRecursive(fpath);
-                            }
-                        }
-                    }
-                }
-                sceIoDclose(dfd);
-            }
+        if (isTaskCancelled(entry.id)) {
+            outErrMsg = "Descarga cancelada";
+            return false;
         }
-
         queue::QueueRecord rec;
         rec.taskId = queue::sanitizeId(taskId);
         rec.gameId = entry.id;
@@ -2169,6 +1970,9 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
         rec.contentId = entry.contentId;
         rec.platformTag = entry.platformTag();
         rec.kind = kind;
+        if (kind == queue::kKindPkg || kind == queue::kKindVpk) {
+            getInstalledVersionCached(entry, rec.previousVersion);
+        }
         rec.url = resolvedUrl;
         rec.extractPath = extractPath;
         rec.zrif = taskZrif;
@@ -2197,29 +2001,31 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
             return folders;
         };
 
-        auto findNewBgdlFolder = [&](const std::unordered_set<std::string>& before, uint32_t hintId) -> std::string {
+        auto findNewBgdlFolder = [&](const std::unordered_set<std::string>& before,
+                                     uint32_t hintId, const std::string& downloadUrl) -> std::string {
+            auto matchesUrl = [&](const std::string& folder) {
+                std::vector<uint8_t> pdb;
+                const std::string path = "ux0:bgdl/t/" + folder + "/d0.pdb";
+                SceIoStat st{};
+                if (sceIoGetstat(path.c_str(), &st) < 0 || st.st_size <= 0 || st.st_size > 64 * 1024) return false;
+                SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
+                if (fd < 0) return false;
+                pdb.resize(static_cast<size_t>(st.st_size));
+                int bytesRead = sceIoRead(fd, pdb.data(), static_cast<SceSize>(pdb.size()));
+                sceIoClose(fd);
+                if (bytesRead <= 0) return false;
+                pdb.resize(static_cast<size_t>(bytesRead));
+                return std::search(pdb.begin(), pdb.end(), downloadUrl.begin(), downloadUrl.end()) != pdb.end();
+            };
             for (int attempt = 0; attempt < 8; ++attempt) {
                 if (attempt > 0) sceKernelDelayThread(100 * 1000);
-                SceUID dfd = sceIoDopen("ux0:bgdl/t");
-                if (dfd >= 0) {
-                    SceIoDirent ent{};
-                    while (sceIoDread(dfd, &ent) > 0) {
-                        if (ent.d_name[0] != '.' && SCE_S_ISDIR(ent.d_stat.st_mode)) {
-                            if (!before.count(ent.d_name)) {
-                                std::string found(ent.d_name);
-                                sceIoDclose(dfd);
-                                return found;
-                            }
-                        }
-                    }
-                    sceIoDclose(dfd);
+                if (hintId > 0) {
+                    char hint[16];
+                    sceClibSnprintf(hint, sizeof(hint), "%08x", static_cast<unsigned>(hintId));
+                    if (matchesUrl(hint)) return hint;
                 }
-            }
-            if (hintId > 0) {
-                char hexBuf[16];
-                sceClibSnprintf(hexBuf, sizeof(hexBuf), "%08x", static_cast<unsigned>(hintId));
-                if (pathExists(std::string("ux0:bgdl/t/") + hexBuf + "/d0.pdb")) {
-                    return hexBuf;
+                for (const auto& folder : snapshotBgdlFolders()) {
+                    if (!before.count(folder) && matchesUrl(folder)) return folder;
                 }
             }
             return {};
@@ -2237,22 +2043,8 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
         std::vector<BgdlAttempt> attempts;
 
         if (isPkgTask) {
-            std::string rifPath;
-            std::string err;
-            std::vector<uint8_t> rifBytes;
-            bool hasLic = false;
-            if (!taskZrif.empty()) {
-                hasLic = decodeZrifToBytes(taskZrif, rifBytes, err);
-            }
-            if (!hasLic && (entry.platform == PlatformKind::PSP || entry.platform == PlatformKind::PS1)) {
-                const std::string synthCid = !entry.contentId.empty()
-                    ? entry.contentId
-                    : ("EP9000-" + (entry.titleId.size() == 9 ? entry.titleId : std::string("PSVITAHUB")) + "_00-0000000000000000");
-                hasLic = createSyntheticPspRif(synthCid, rifBytes);
-            }
-            if (hasLic && writeWholeFile(kBgdlRifPath, rifBytes.data(), rifBytes.size())) {
-                rifPath = kBgdlRifPath;
-            }
+            const bool pspOrPs1 = entry.platform == PlatformKind::PSP || entry.platform == PlatformKind::PS1;
+            const std::string rifPath = prepareNativeRif(taskZrif, entry.contentId, entry.titleId, pspOrPs1);
             const bool needsProxy = !isHttpPlain(resolvedUrl);
             const std::string pkgUrl = needsProxy ? queue::localProxyUrl(rec.taskId, "pkg") : resolvedUrl;
             attempts.push_back({pkgBgdlType, pkgUrl, rifPath});
@@ -2279,7 +2071,7 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
                 outErrMsg = err;
                 continue;
             }
-            std::string newFolder = findNewBgdlFolder(beforeFolders, candidateId);
+            std::string newFolder = findNewBgdlFolder(beforeFolders, candidateId, att.url);
             if (!newFolder.empty()) {
                 outFolder = newFolder;
                 outBgdlId = static_cast<uint32_t>(std::strtoul(newFolder.c_str(), nullptr, 16));
@@ -2343,14 +2135,20 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
         return true;
     };
 
-    const bool isPkg = looksLikePkg(entry.primaryUrl);
+    const bool isRom = entry.platform == PlatformKind::Rom;
+    if (isRom && (!externalDaemonProxy_ || connectedDaemonVersion_ < 123 || entry.dataExtractPath.empty())) {
+        outToastMessage = I18n::tr("Actualiza el módulo de descargas y reinicia para descargar ROMs",
+                                  "Update the download module and restart to download ROMs");
+        return false;
+    }
+    const bool isPkg = !isRom && looksLikePkg(entry.primaryUrl);
     const bool wantData = (mode == DownloadMode::FullPackage && !entry.dataFilesUrl.empty());
     log_debug("APP", "enqueueDownload (100%% native ux0:bgdl/t/): id='%s' isPkg=%d wantData=%d nativeBgdl=%d proxyAlive=%d",
               entry.id.c_str(), isPkg ? 1 : 0, wantData ? 1 : 0,
               nativeBgdlReady_ ? 1 : 0, daemonProxyAlive_ ? 1 : 0);
 
     if (!nativeBgdlReady_ || ((!isPkg || !isHttpPlain(entry.primaryUrl)) && !daemonProxyAlive_)) {
-        if (!isPkg && !entry.primaryUrl.empty()) {
+        if (!isRom && !isPkg && !entry.primaryUrl.empty()) {
             std::string effUrl = entry.primaryUrl;
             uint64_t probed = entry.sizeBytes;
             long httpCode = 0;
@@ -2368,8 +2166,8 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
     const int pkgType = (entry.platform == PlatformKind::PSP || entry.platform == PlatformKind::PS1)
                             ? 0x00
                             : 0x16;
-    const std::string primaryKind = (entry.platform == PlatformKind::Rom)
-        ? std::string(queue::kKindDataZip)
+    const std::string primaryKind = isRom
+        ? std::string(queue::kKindRom)
         : (isPkg ? std::string(queue::kKindPkg) : std::string(queue::kKindVpk));
 
     uint32_t mainBgdlId = 0;
@@ -2377,16 +2175,17 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
     std::string mainErr;
     bool mainOk = false;
 
+    const std::string romDestination = isRom ? entry.dataExtractPath : "";
     if (!entry.primaryUrl.empty()) {
         mainOk = enqueueViaBgdl(entry.id, entry.title, primaryKind, entry.primaryUrl,
-                                "", zrif, pkgType, entry.sizeBytes, mainBgdlId, mainFolder, mainErr);
+                                romDestination, zrif, pkgType, entry.sizeBytes, mainBgdlId, mainFolder, mainErr);
         // Automatic fallback across merged variants (PSVitaAlive / VitaDB / VitaForge) if primary link is 404/broken
         if (!mainOk && entry.variants.size() > 1) {
             for (const auto& var : entry.variants) {
                 if (var.primaryUrl.empty() || var.primaryUrl == entry.primaryUrl) continue;
                 std::string altErr;
                 if (enqueueViaBgdl(entry.id, entry.title, primaryKind, var.primaryUrl,
-                                   "", zrif, pkgType, var.sizeBytes, mainBgdlId, mainFolder, altErr)) {
+                                   romDestination, zrif, pkgType, var.sizeBytes, mainBgdlId, mainFolder, altErr)) {
                     mainOk = true;
                     mainErr.clear();
                     break;
@@ -2424,23 +2223,24 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
                                         : entry.dataExtractPath;
         dataOk = enqueueViaBgdl(dataTaskId, dataTitle, queue::kKindDataZip, entry.dataFilesUrl,
                                 destDir, "", 0x01, entry.dataFilesSizeBytes, dataBgdlId, dataFolder, dataErr);
-        if (dataOk) {
-            VitaLockGuard lock(mutex_);
-            DownloadTaskInfo dinfo;
-            dinfo.id = dataTaskId;
-            dinfo.taskId = queue::sanitizeId(dataTaskId);
-            dinfo.bgdlFolder = dataFolder;
-            dinfo.title = dataTitle;
-            dinfo.titleId = entry.titleId;
-            dinfo.platformTag = "DATA";
-            dinfo.sizeLabel = CatalogManager::formatBytes(entry.dataFilesSizeBytes);
-            dinfo.nativeBgdlId = dataBgdlId;
-            dinfo.isNativeBgdl = true;
-            dinfo.state = TaskState::DownloadingNativeBgdl;
-            dinfo.statusText = "Data Files en LiveArea (#" + std::to_string(dataBgdlId) + ")";
-            dinfo.progressPct = 1;
-            managedTasks_.insert(managedTasks_.begin(), dinfo);
-        }
+        DownloadTaskInfo dinfo;
+        dinfo.id = dataTaskId;
+        dinfo.taskId = queue::sanitizeId(dataTaskId);
+        dinfo.bgdlFolder = dataFolder;
+        dinfo.title = dataTitle;
+        dinfo.titleId = entry.titleId;
+        dinfo.platformTag = "DATA";
+        dinfo.sizeLabel = CatalogManager::formatBytes(entry.dataFilesSizeBytes);
+        dinfo.nativeBgdlId = dataBgdlId;
+        dinfo.isNativeBgdl = dataOk;
+        dinfo.state = dataOk ? TaskState::DownloadingNativeBgdl : TaskState::Failed;
+        dinfo.statusText = dataOk ? "Data Files en LiveArea (#" + std::to_string(dataBgdlId) + ")"
+                                 : ("No se pudieron poner los Data Files en cola: " + dataErr);
+        dinfo.progressPct = dataOk ? 1 : 0;
+        VitaLockGuard lock(mutex_);
+        managedTasks_.erase(std::remove_if(managedTasks_.begin(), managedTasks_.end(),
+            [&](const DownloadTaskInfo& task) { return task.taskId == dinfo.taskId; }), managedTasks_.end());
+        managedTasks_.insert(managedTasks_.begin(), std::move(dinfo));
     }
 
     if (mainOk && dataOk) {
@@ -2449,7 +2249,8 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
         return true;
     }
     if (mainOk) {
-        outToastMessage = "Enviado a notificaciones LiveArea (#" + std::to_string(mainBgdlId) + ")";
+        outToastMessage = wantData ? ("VPK en LiveArea. Fallaron los Data Files: " + dataErr)
+                                  : ("Enviado a notificaciones LiveArea (#" + std::to_string(mainBgdlId) + ")");
         return true;
     }
     if (dataOk) {
@@ -2457,7 +2258,7 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
         return true;
     }
 
-    if (!mainOk && !isPkg && !entry.primaryUrl.empty() && mainErr.find("HTTP 404") == std::string::npos) {
+    if (!mainOk && !isRom && !isPkg && !entry.primaryUrl.empty() && mainErr.find("HTTP 404") == std::string::npos) {
         std::string effUrl = entry.primaryUrl;
         uint64_t probed = entry.sizeBytes;
         long httpCode = 0;
@@ -2469,6 +2270,20 @@ bool BgdlManager::enqueueDownload(const CatalogEntry& entry, DownloadMode mode, 
 
     outToastMessage = !mainErr.empty() ? mainErr : (!dataErr.empty() ? dataErr : "Error al inyectar en ux0:bgdl/t/");
     return false;
+}
+
+static void enqueueInstalledNotice(const std::string& id, const std::string& title,
+                                   const std::string& titleId, bool updated) {
+    queue::QueueRecord notice;
+    notice.taskId = "installed_" + id;
+    notice.gameId = id;
+    notice.title = title;
+    notice.titleId = titleId;
+    notice.kind = queue::kKindInstallNotice;
+    notice.status = "queued";
+    notice.statusText = updated ? "Actualización instalada. Pulsa para jugar."
+                                : "Instalado. Pulsa para jugar.";
+    queue::writeRecordAtomic(notice);
 }
 
 bool BgdlManager::startDirectVpkFallback(const CatalogEntry& entry,
@@ -2573,8 +2388,9 @@ bool BgdlManager::startDirectVpkFallback(const CatalogEntry& entry,
             curl_easy_setopt(curl, CURLOPT_URL, j->url.c_str());
             curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
             curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+            curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
             curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
             curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
             curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
@@ -2649,11 +2465,13 @@ bool BgdlManager::startDirectVpkFallback(const CatalogEntry& entry,
         }
 
         updateUi(TaskState::DownloadingNativeBgdl, 96, I18n::tr("Instalando burbuja...", "Installing bubble..."));
+        const bool updating = self->isTitleInstalledCached(j->entry);
         if (self->promoteVpkDirectory(kVpkStageDir, err)) {
             sceIoRemove(vpkPath.c_str());
             removeTreeRecursive(kVpkStageDir);
             self->refreshInstalledCache();
             updateUi(TaskState::Completed, 100, I18n::tr("Instalado en LiveArea", "Installed to LiveArea"));
+            enqueueInstalledNotice(j->entry.id, j->entry.title, j->entry.titleId, updating);
             self->pushAsyncNotification(j->entry.title + I18n::tr(" instalado correctamente", " installed successfully"));
         } else {
             sceIoRemove(vpkPath.c_str());
@@ -2688,6 +2506,9 @@ bool BgdlManager::cancelTask(const std::string& idOrTaskId, std::string& outToas
         cancelledIds_.insert(idOrTaskId);
         cancelledIds_.insert(safeId);
         cancelledIds_.insert(linkedDataId);
+        pendingEnqueueQueue_.erase(std::remove_if(pendingEnqueueQueue_.begin(), pendingEnqueueQueue_.end(),
+            [&](const InternalJob& job) { return queue::sanitizeId(job.entry.id) == safeId; }),
+            pendingEnqueueQueue_.end());
 
         auto matchAndCollect = [&](std::vector<DownloadTaskInfo>& list) {
             for (auto it = list.begin(); it != list.end(); ) {
@@ -2730,6 +2551,14 @@ bool BgdlManager::cancelTask(const std::string& idOrTaskId, std::string& outToas
         }
         sceIoRemove(qf.c_str());
         sceIoRemove((qf + ".tmp").c_str());
+        sceIoRemove((qf + ".previous").c_str());
+        if (queue::isAutoDownload(rec.kind)) {
+            const std::string base = std::string(queue::kReadyDir) + "/" + rec.taskId;
+            sceIoRemove((base + ".auto.part").c_str());
+            sceIoRemove((base + ".auto.meta").c_str());
+            sceIoRemove((base + ".auto.done").c_str());
+            sceIoRemove((base + ".auto.rif").c_str());
+        }
     }
 
     // Delete native ux0:bgdl/t/<folder>/ directories and temp files
@@ -2796,6 +2625,7 @@ int BgdlManager::clearHistory(std::string& outToastMessage) {
     for (const auto& qf : queueFilesToDelete) {
         if (sceIoRemove(qf.c_str()) >= 0) ++removed;
         sceIoRemove((qf + ".tmp").c_str());
+        sceIoRemove((qf + ".previous").c_str());
     }
     for (const auto& folder : foldersToDelete) {
         if (!folder.empty()) removeTreeRecursive("ux0:bgdl/t/" + folder);
@@ -2848,6 +2678,28 @@ bool BgdlManager::removeHistoryEntry(const std::string& idOrTaskId, std::string&
 }
 
 void BgdlManager::cleanupFailedBgdlTasks() {
+    std::unordered_set<std::string> pendingFolders;
+    SceUID queueDir = sceIoDopen(queue::kQueueDir);
+    if (queueDir >= 0) {
+        SceIoDirent entry{};
+        while (sceIoDread(queueDir, &entry) > 0) {
+            if (entry.d_name[0] == '.' || SCE_S_ISDIR(entry.d_stat.st_mode)) continue;
+            const std::string name = entry.d_name;
+            if (name.size() < 6 || name.compare(name.size() - 5, 5, ".json") != 0) continue;
+            queue::QueueRecord rec;
+            if (!queue::readRecordFile(std::string(queue::kQueueDir) + "/" + name, rec)) continue;
+            if (rec.status == "completed" || rec.status == "failed") continue;
+            if (!rec.bgdlFolder.empty()) {
+                pendingFolders.insert(rec.bgdlFolder);
+            } else if (rec.bgdlId > 0) {
+                char folder[16];
+                sceClibSnprintf(folder, sizeof(folder), "%08x", static_cast<unsigned>(rec.bgdlId));
+                pendingFolders.insert(folder);
+            }
+        }
+        sceIoDclose(queueDir);
+    }
+
     SceUID dfd = sceIoDopen("ux0:bgdl/t");
     if (dfd < 0) return;
 
@@ -2855,6 +2707,8 @@ void BgdlManager::cleanupFailedBgdlTasks() {
     SceIoDirent ent{};
     while (sceIoDread(dfd, &ent) > 0) {
         if (ent.d_name[0] == '.' || !SCE_S_ISDIR(ent.d_stat.st_mode)) continue;
+        // A networking error can leave a resumable partial download in the native queue.
+        if (pendingFolders.count(ent.d_name)) continue;
         const std::string dirPath = std::string("ux0:bgdl/t/") + ent.d_name;
         const std::string pdbPath = dirPath + "/d0.pdb";
 
@@ -2979,7 +2833,7 @@ bool BgdlManager::uninstallTitle(const CatalogEntry& entry, std::string& outMess
                     int rGet = scePromoterUtilityGetResult(&opRes);
                     log_debug("APP", "uninstall getResult('%s') -> 0x%08X opRes=0x%08X",
                               entry.titleId.c_str(), static_cast<unsigned>(rGet), static_cast<unsigned>(opRes));
-                    if (opRes == 0 || !pathExists(appDir)) {
+                    if ((rGet >= 0 && opRes == 0) || !pathExists(appDir)) {
                         promoterDeleted = true;
                         removedAnything = true;
                     }
@@ -3003,21 +2857,25 @@ bool BgdlManager::uninstallTitle(const CatalogEntry& entry, std::string& outMess
                 urec.kind = "uninstall";
                 urec.status = "queued";
                 urec.statusText = "Desinstalando burbuja...";
-                queue::writeRecordAtomic(urec);
-                delegatedToDaemon = true;
-                removedAnything = true;
-                log_debug("APP", "Delegated LiveArea uninstall of '%s' to SceShell daemon", entry.titleId.c_str());
-                // Wait up to 4.5s for SceShell daemon to delete bubble + ux0:app/<TITLE_ID>
-                for (int w = 0; w < 30 && pathExists(appDir); ++w) {
-                    sceKernelDelayThread(150 * 1000);
-                }
-                if (!pathExists(appDir)) {
-                    promoterDeleted = true;
+                delegatedToDaemon = queue::writeRecordAtomic(urec);
+                if (delegatedToDaemon) {
+                    for (int w = 0; w < 30 && pathExists(appDir); ++w) {
+                        sceKernelDelayThread(150 * 1000);
+                    }
+                    promoterDeleted = !pathExists(appDir);
+                    removedAnything = promoterDeleted;
                 }
             }
         }
 
-        // Remove any residual traces in ux0:app (only if not waiting on daemon), patch, addcont, and license
+        if (pathExists(appDir) && !promoterDeleted) {
+            outMessage = delegatedToDaemon
+                ? I18n::tr("Desinstalación pendiente en LiveArea", "Uninstall pending in LiveArea")
+                : I18n::tr("No se pudo desinstalar el título", "Could not uninstall the title");
+            return false;
+        }
+
+        // Remove residual files after the native uninstall.
         const std::string residualDirs[4] = {
             "ux0:app/" + entry.titleId,
             "ux0:patch/" + entry.titleId,
@@ -3029,7 +2887,7 @@ bool BgdlManager::uninstallTitle(const CatalogEntry& entry, std::string& outMess
             if (pathExists(residualDirs[idx])) {
                 log_debug("APP", "Removing residual title dir '%s'", residualDirs[idx].c_str());
                 removeTreeRecursive(residualDirs[idx]);
-                removedAnything = true;
+                removedAnything |= !pathExists(residualDirs[idx]);
             }
         }
     }
@@ -3045,7 +2903,7 @@ bool BgdlManager::uninstallTitle(const CatalogEntry& entry, std::string& outMess
         if (pathExists(p)) {
             log_debug("APP", "Removing Data Files directory '%s'", p.c_str());
             removeTreeRecursive(p);
-            removedAnything = true;
+            removedAnything |= !pathExists(p);
         }
     };
 
@@ -3166,24 +3024,17 @@ bool BgdlManager::enqueueDownloadAsync(const CatalogEntry& entry, DownloadMode m
         return false;
     }
 
-    const StorageCheckResult sp = checkUx0SpaceForEntry(entry, mode);
-    if (!sp.sufficient) {
-        outImmediateMsg = std::string(I18n::tr("Espacio insuficiente en ux0: necesitas ",
-                                               "Insufficient space on ux0: need ")) +
-                          CatalogManager::formatBytes(sp.requiredBytes) +
-                          I18n::tr(" y tienes ", " and have ") +
-                          CatalogManager::formatBytes(sp.freeBytes);
-        return false;
-    }
-
     {
         VitaLockGuard lock(mutex_);
         for (const auto& t : managedTasks_) {
-            if (t.id == entry.id && t.state != TaskState::Completed && t.state != TaskState::Failed) {
+            if ((t.id == entry.id || t.id == entry.id + "_data") && t.state != TaskState::Completed && t.state != TaskState::Failed) {
                 outImmediateMsg = entry.title + I18n::tr(" ya está en cola", " is already queued");
                 return false;
             }
         }
+        cancelledIds_.erase(entry.id);
+        cancelledIds_.erase(queue::sanitizeId(entry.id));
+        cancelledIds_.erase(queue::sanitizeId(entry.id + "_data"));
         DownloadTaskInfo placeholder;
         placeholder.id = entry.id;
         placeholder.taskId = queue::sanitizeId(entry.id);
@@ -3196,14 +3047,14 @@ bool BgdlManager::enqueueDownloadAsync(const CatalogEntry& entry, DownloadMode m
         placeholder.progressPct = 0;
         placeholder.statusText = (entry.platform == PlatformKind::Plugin)
             ? I18n::tr("Descargando plugin en ur0:tai/...", "Downloading plugin to ur0:tai/...")
-            : I18n::tr("En cola ✓", "Queued ✓");
+            : I18n::tr("En cola", "Queued");
         managedTasks_.insert(managedTasks_.begin(), placeholder);
         pendingEnqueueQueue_.push_back(InternalJob{entry, mode});
     }
 
     outImmediateMsg = (entry.platform == PlatformKind::Plugin)
         ? I18n::tr("Instalando plugin en ur0:tai/...", "Installing plugin to ur0:tai/...")
-        : I18n::tr("En cola ✓", "Queued ✓");
+        : I18n::tr("En cola", "Queued");
     return true;
 }
 
@@ -3246,8 +3097,9 @@ void BgdlManager::installPluginJob(const CatalogEntry& entry) {
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, wr);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
         res = curl_easy_perform(curl);
@@ -3282,40 +3134,111 @@ void BgdlManager::installPluginJob(const CatalogEntry& entry) {
 }
 
 void BgdlManager::processAsyncEnqueueJob(const InternalJob& job) {
+    if (isTaskCancelled(job.entry.id)) return;
+    const auto space = checkUx0SpaceForEntry(job.entry, job.mode);
+    if (!space.sufficient) {
+        const std::string message = I18n::tr("Espacio insuficiente. Se necesitan ", "Insufficient space. Required: ") +
+            CatalogManager::formatBytes(space.requiredBytes);
+        updateTaskState(job.entry.id, TaskState::Failed, 0, message);
+        pushAsyncNotification(message);
+        return;
+    }
     if (job.entry.platform == PlatformKind::Plugin) {
         installPluginJob(job.entry);
         return;
     }
-
-    // Remove the non-blocking Queued placeholder right before enqueueDownload() injects the live BGDL entry
+    updateTaskState(job.entry.id, TaskState::Preparing, 0,
+                    I18n::tr("Preparando descarga…", "Preparing download…"));
+    std::string message;
+    const bool queued = enqueueDownload(job.entry, job.mode, message);
+    if (isTaskCancelled(job.entry.id)) {
+        cancelTask(job.entry.id, message);
+        return;
+    }
+    if (!queued) updateTaskState(job.entry.id, TaskState::Failed, 0, message);
     {
         VitaLockGuard lock(mutex_);
-        for (auto it = managedTasks_.begin(); it != managedTasks_.end(); ) {
-            if (it->id == job.entry.id && !it->isNativeBgdl && it->state == TaskState::Queued) {
-                it = managedTasks_.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        managedTasks_.erase(std::remove_if(managedTasks_.begin(), managedTasks_.end(),
+            [&](const DownloadTaskInfo& task) {
+                return task.id == job.entry.id && task.state == TaskState::Preparing;
+            }), managedTasks_.end());
     }
+    pushAsyncNotification(message);
+}
 
-    std::string toastMsg;
-    if (!enqueueDownload(job.entry, job.mode, toastMsg)) {
-        VitaLockGuard lock(mutex_);
-        DownloadTaskInfo failInfo;
-        failInfo.id = job.entry.id;
-        failInfo.taskId = queue::sanitizeId(job.entry.id);
-        failInfo.title = job.entry.title;
-        failInfo.titleId = job.entry.titleId;
-        failInfo.platformTag = job.entry.platformTag();
-        failInfo.sizeLabel = job.entry.sizeLabel;
-        failInfo.state = TaskState::Failed;
-        failInfo.statusText = toastMsg;
-        managedTasks_.insert(managedTasks_.begin(), failInfo);
-        pushAsyncNotification(toastMsg);
-    } else if (!toastMsg.empty()) {
-        pushAsyncNotification(toastMsg);
+void BgdlManager::handoffReadyPackages(uint64_t freeBytes) {
+    if (!externalDaemonProxy_ || connectedDaemonVersion_ != 118 || !nativeBgdlReady_) return;
+    SceUID dir = sceIoDopen(queue::kQueueDir);
+    if (dir < 0) return;
+
+    SceIoDirent ent{};
+    while (sceIoDread(dir, &ent) > 0) {
+        if (ent.d_name[0] == '.' || SCE_S_ISDIR(ent.d_stat.st_mode)) continue;
+        const std::string filename = ent.d_name;
+        if (filename.size() < 6 || filename.compare(filename.size() - 5, 5, ".json") != 0) continue;
+        queue::QueueRecord rec;
+        const std::string path = std::string(queue::kQueueDir) + "/" + filename;
+        if (!queue::readRecordFile(path, rec) || rec.kind != queue::kKindAutoPkg ||
+            rec.status != "pkg_ready" || isTaskCancelled(rec.taskId)) continue;
+
+        const std::string url = queue::localProxyUrl(rec.taskId, "pkg");
+        std::string folder;
+        SceUID tasks = sceIoDopen("ux0:bgdl/t");
+        if (tasks >= 0) {
+            SceIoDirent task{};
+            while (sceIoDread(tasks, &task) > 0) {
+                if (task.d_name[0] == '.' || !SCE_S_ISDIR(task.d_stat.st_mode)) continue;
+                const std::string pdbPath = std::string("ux0:bgdl/t/") + task.d_name + "/d0.pdb";
+                SceUID fd = sceIoOpen(pdbPath.c_str(), SCE_O_RDONLY, 0);
+                if (fd < 0) continue;
+                char pdb[2048];
+                int n = sceIoRead(fd, pdb, sizeof(pdb));
+                sceIoClose(fd);
+                if (n > 0 && std::search(pdb, pdb + n, url.begin(), url.end()) != pdb + n) {
+                    folder = task.d_name;
+                    break;
+                }
+            }
+            sceIoDclose(tasks);
+        }
+
+        if (folder.empty()) {
+            if (freeBytes > 0 && freeBytes < rec.totalBytes) {
+                const std::string message = "PKG descargado. Falta espacio para instalarlo";
+                if (rec.statusText != message) {
+                    rec.statusText = message;
+                    queue::writeRecordAtomic(rec);
+                }
+                continue;
+            }
+
+            const bool pspOrPs1 = rec.platformTag == "PSP" || rec.platformTag == "PS1";
+            const std::string rif = prepareNativeRif(rec.zrif, rec.contentId, rec.titleId, pspOrPs1);
+            uint32_t nativeId = 0;
+            std::string error;
+            if (!enqueueNativeBgdl(rec.title, url, rif, "ux0:bgdl/icon0.png",
+                                   pspOrPs1 ? 0x00 : 0x16, nativeId, error)) {
+                log_debug("APP", "PKG handoff failed for '%s': %s", rec.taskId.c_str(), error.c_str());
+                continue;
+            }
+            char hex[16];
+            sceClibSnprintf(hex, sizeof(hex), "%08x", static_cast<unsigned>(nativeId));
+            folder = hex;
+            freeBytes = (freeBytes > rec.totalBytes) ? freeBytes - rec.totalBytes : 0;
+        }
+        if (isTaskCancelled(rec.taskId)) {
+            removeTreeRecursive("ux0:bgdl/t/" + folder);
+            continue;
+        }
+        rec.bgdlFolder = folder;
+        rec.bgdlId = static_cast<uint32_t>(std::strtoul(folder.c_str(), nullptr, 16));
+        rec.downloadedBytes = 0;
+        rec.progressPct = 0;
+        rec.status = "installing";
+        rec.statusText = "PKG entregado al instalador de LiveArea";
+        queue::writeRecordAtomic(rec);
     }
+    sceIoDclose(dir);
 }
 
 void BgdlManager::workerLoop() {
@@ -3359,7 +3282,9 @@ void BgdlManager::workerLoop() {
         if (forcedPoll || ++finalizeTick >= 40) {
             finalizeTick = 0;
             pollNativeBgdlTasks();
-            cachedUx0FreeBytes_.store(getUx0FreeBytes(), std::memory_order_relaxed);
+            const uint64_t freeBytes = getUx0FreeBytes();
+            cachedUx0FreeBytes_.store(freeBytes, std::memory_order_relaxed);
+            handoffReadyPackages(freeBytes);
             // Always run finalizeReadyBgdlTasks() so in-app 64-bit ZIP64 recovery handles
             // >2 GiB archives even before rebooting SceShell for a daemon plugin update!
             finalizeReadyBgdlTasks();
@@ -3407,15 +3332,17 @@ bool BgdlManager::extractZipMinizip(const std::string& zipPath,
     if (!base.empty() && base.back() != '/' && base.back() != ':') base.push_back('/');
 
     std::vector<uint8_t> buf(64 * 1024);
+    VitaZipFile* stagedFiles = nullptr;
     uint64_t entriesDone = 0;
     bool hadError = false;
 
-    if (unzGoToFirstFile(uf) == UNZ_OK) {
+    int entryResult = unzGoToFirstFile(uf);
+    if (entryResult == UNZ_OK) {
         do {
             if (isTaskCancelled(taskId)) {
                 outErr = "Cancelado por el usuario";
-                unzClose(uf);
-                return false;
+                hadError = true;
+                break;
             }
             sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
             char nameBuf[512];
@@ -3438,8 +3365,11 @@ bool BgdlManager::extractZipMinizip(const std::string& zipPath,
             }
 
             // Prevent zip-slip directory traversal
-            if (entryName.empty() || entryName.find("..") != std::string::npos) {
-                continue;
+            if (fi.size_filename >= sizeof(nameBuf) - 1 || entryName.empty() ||
+                entryName.find("..") != std::string::npos || entryName.find(':') != std::string::npos) {
+                outErr = "Ruta ZIP no válida";
+                hadError = true;
+                break;
             }
 
             const std::string fullPath = base + entryName;
@@ -3451,7 +3381,7 @@ bool BgdlManager::extractZipMinizip(const std::string& zipPath,
                     makeDirsRecursive(fullPath.substr(0, slash));
                 }
                 if (unzOpenCurrentFile(uf) == UNZ_OK) {
-                    SceUID outFd = sceIoOpen(fullPath.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+                    SceUID outFd = vita_zip_stage(&stagedFiles, fullPath.c_str());
                     if (outFd >= 0) {
                         int bytesRead = 0;
                         while ((bytesRead = unzReadCurrentFile(uf, buf.data(), static_cast<unsigned>(buf.size()))) > 0) {
@@ -3465,13 +3395,23 @@ bool BgdlManager::extractZipMinizip(const std::string& zipPath,
                             outErr = "Error de descompresión ZIP";
                             hadError = true;
                         }
-                        sceIoClose(outFd);
+                        if (sceIoClose(outFd) < 0 && !hadError) {
+                            outErr = "Error cerrando archivo extraído";
+                            hadError = true;
+                        }
                     } else {
                         outErr = "No se pudo crear archivo en ux0:";
                         hadError = true;
                     }
-                    unzCloseCurrentFile(uf);
+                    if (unzCloseCurrentFile(uf) != UNZ_OK && !hadError) {
+                        outErr = "CRC ZIP incorrecto";
+                        hadError = true;
+                    }
                     if (hadError) break;
+                } else {
+                    outErr = "No se pudo abrir la entrada ZIP";
+                    hadError = true;
+                    break;
                 }
             }
 
@@ -3480,11 +3420,14 @@ bool BgdlManager::extractZipMinizip(const std::string& zipPath,
                 int pct = basePct + static_cast<int>((static_cast<double>(entriesDone) / static_cast<double>(gi.number_entry)) * spanPct);
                 updateTaskState(taskId, TaskState::ExtractingData, pct, stageLabel);
             }
-        } while (unzGoToNextFile(uf) == UNZ_OK);
+        } while ((entryResult = unzGoToNextFile(uf)) == UNZ_OK);
     }
 
     unzClose(uf);
-    return (entriesDone > 0 && !hadError);
+    const bool valid = entriesDone > 0 && !hadError && entryResult == UNZ_END_OF_LIST_OF_FILE;
+    const bool installed = vita_zip_finish(stagedFiles, valid);
+    if (!installed && outErr.empty()) outErr = "No se pudo completar la extracción";
+    return installed;
 }
 
 bool BgdlManager::buildFakeHeadBin(const std::string& packageDir, std::string& outErr) {
@@ -3597,7 +3540,8 @@ bool BgdlManager::promoteVpkDirectory(const std::string& stagedDir, std::string&
             }
             int opResult = 0;
             int rGetRes = scePromoterUtilityGetResult(&opResult);
-            ok = !pathExists(stagedDir) || (opResult == 0);
+            ok = rGetRes >= 0 && opResult == 0;
+            if (!ok) outErr = "El sistema no confirmó la instalación";
             log_debug("APP", "promoteVpkDirectory done: polls=%d getRes=0x%08X opRes=0x%08X ok=%d",
                       polls, static_cast<unsigned>(rGetRes), static_cast<unsigned>(opResult), ok ? 1 : 0);
         } else {
@@ -3663,7 +3607,7 @@ void BgdlManager::finalizeReadyBgdlTasks() {
                 while (sceIoDread(bd, &be) > 0) {
                     if (be.d_name[0] == '.' || SCE_S_ISDIR(be.d_stat.st_mode)) continue;
                     if (std::strcmp(be.d_name, "d0.pdb") == 0 || std::strcmp(be.d_name, "d1.pdb") == 0 ||
-                        std::strcmp(be.d_name, "ICON0.PNG") == 0 || std::strcmp(be.d_name, "param.sfo") == 0) continue;
+                        (std::strcmp(be.d_name, "ICON0.PNG") == 0 || std::strcmp(be.d_name, "icon0.png") == 0) || std::strcmp(be.d_name, "param.sfo") == 0) continue;
                     if (be.d_stat.st_size > bestSz) {
                         bestSz = be.d_stat.st_size;
                         bestFile = dir + "/" + be.d_name;
@@ -3671,21 +3615,11 @@ void BgdlManager::finalizeReadyBgdlTasks() {
                 }
                 sceIoDclose(bd);
                 if (!bestFile.empty() && static_cast<uint64_t>(bestSz) >= rec.totalBytes) {
-                    // Verify ZIP End-Of-Central-Directory (PK\x05\x06) before attempting extraction
-                    SceUID zfd = sceIoOpen(bestFile.c_str(), SCE_O_RDONLY, 0);
-                    if (zfd >= 0) {
-                        SceOff tailLen = (bestSz > 4096) ? 4096 : bestSz;
-                        sceIoLseek(zfd, bestSz - tailLen, SCE_SEEK_SET);
-                        std::vector<uint8_t> tail(static_cast<size_t>(tailLen));
-                        int rd = sceIoRead(zfd, tail.data(), static_cast<SceSize>(tail.size()));
-                        sceIoClose(zfd);
-                        for (int i = rd - 22; i >= 0; --i) {
-                            if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
-                                payloadPath = bestFile;
-                                ready = true;
-                                break;
-                            }
-                        }
+                    unzFile zip = vita_unzOpen64(bestFile.c_str());
+                    if (zip) {
+                        unzClose(zip);
+                        payloadPath = bestFile;
+                        ready = true;
                     }
                 }
             }
@@ -3773,6 +3707,7 @@ void BgdlManager::finalizeReadyBgdlTasks() {
                     patchBgdlPdbFiles(rec.bgdlFolder, rec.titleId, rec.contentId, true, false);
                 }
                 refreshInstalledCache();
+                enqueueInstalledNotice(rec.taskId, rec.title, rec.titleId, !rec.previousVersion.empty());
                 log_debug("APP", "Post-BGDL VPK promoted OK for '%s' (titleId='%s')",
                           rec.taskId.c_str(), rec.titleId.c_str());
             } else {
@@ -3864,7 +3799,8 @@ bool BgdlManager::parseBgdlPdb(const std::string& pdbPath, DownloadTaskInfo& out
     return true;
 }
 
-void BgdlManager::loadQueueJsonTasks(std::vector<DownloadTaskInfo>& outTasks) {
+void BgdlManager::loadQueueJsonTasks(std::vector<DownloadTaskInfo>& outTasks,
+                                    std::unordered_set<std::string>& cancelledNativeTasks) {
     SceUID dfd = sceIoDopen(queue::kQueueDir);
     if (dfd < 0) return;
 
@@ -3875,10 +3811,49 @@ void BgdlManager::loadQueueJsonTasks(std::vector<DownloadTaskInfo>& outTasks) {
         if (fn.size() < 6 || fn.compare(fn.size() - 5, 5, ".json") != 0) continue;
 
         queue::QueueRecord rec;
-        if (!queue::readRecordFile(std::string(queue::kQueueDir) + "/" + fn, rec)) continue;
+        const std::string path = std::string(queue::kQueueDir) + "/" + fn;
+        if (!queue::readRecordFile(path, rec) || rec.kind == queue::kKindInstallNotice) continue;
+
+        // A cancelled BGDL task loses its native folder. Keep records during export/install.
+        const bool nativeTransfer = !rec.bgdlFolder.empty() &&
+            (rec.status == "queued" || rec.status == "downloading" ||
+             (rec.kind == queue::kKindAutoPkg && rec.status == "installing"));
+        const std::string ready = std::string(queue::kReadyDir) + "/" + rec.taskId;
+        if (nativeTransfer && rec.progressPct < 100 && !pathExists(ready + ".bin")) {
+            SceIoStat folder{};
+            const int stat = sceIoGetstat(("ux0:bgdl/t/" + rec.bgdlFolder).c_str(), &folder);
+            if (static_cast<uint32_t>(stat) == 0x80010002u) {
+                unsigned& missed = missingNativeTaskPolls_[rec.taskId];
+                if (++missed >= 2) {
+                    queue::QueueRecord current;
+                    if (queue::readRecordFile(path, current) && current.status == rec.status &&
+                        current.bgdlFolder == rec.bgdlFolder && current.progressPct < 100 &&
+                        !pathExists(ready + ".bin") && sceIoRemove(path.c_str()) >= 0) {
+                        sceIoRemove((path + ".tmp").c_str());
+                        sceIoRemove((path + ".app.tmp").c_str());
+                        sceIoRemove((path + ".previous").c_str());
+                        if (rec.kind == queue::kKindAutoPkg) {
+                            sceIoRemove((ready + ".auto.done").c_str());
+                            sceIoRemove((ready + ".auto.meta").c_str());
+                            sceIoRemove((ready + ".auto.rif").c_str());
+                        }
+                        cancelledNativeTasks.insert(rec.taskId);
+                        missingNativeTaskPolls_.erase(rec.taskId);
+                        continue;
+                    }
+                }
+            } else {
+                missingNativeTaskPolls_.erase(rec.taskId);
+            }
+        } else {
+            missingNativeTaskPolls_.erase(rec.taskId);
+        }
+
 
         DownloadTaskInfo info;
-        info.id = rec.gameId.empty() ? rec.taskId : rec.gameId;
+        const bool separateData = (rec.kind == queue::kKindDataZip || rec.kind == queue::kKindAutoData) &&
+                                  rec.taskId != queue::sanitizeId(rec.gameId);
+        info.id = (separateData || rec.gameId.empty()) ? rec.taskId : rec.gameId;
         info.taskId = rec.taskId;
         info.bgdlFolder = rec.bgdlFolder;
         info.title = rec.title;
@@ -3902,7 +3877,7 @@ void BgdlManager::loadQueueJsonTasks(std::vector<DownloadTaskInfo>& outTasks) {
         if (rec.status == "completed") info.state = TaskState::Completed;
         else if (rec.status == "failed") info.state = TaskState::Failed;
         else if (rec.status == "extracting") info.state = TaskState::ExtractingData;
-        else if (rec.status == "installing") info.state = TaskState::InstallingLiveArea;
+        else if (rec.status == "installing" || rec.status == "pkg_ready") info.state = TaskState::InstallingLiveArea;
         else info.state = TaskState::DownloadingNativeBgdl;
 
         outTasks.push_back(std::move(info));
@@ -3913,7 +3888,8 @@ void BgdlManager::loadQueueJsonTasks(std::vector<DownloadTaskInfo>& outTasks) {
 void BgdlManager::pollNativeBgdlTasks() {
     std::vector<DownloadTaskInfo> scanned;
     // 1) Load atomic queue JSON records updated by ps5store_daemon.suprx (persists across restarts!)
-    loadQueueJsonTasks(scanned);
+    std::unordered_set<std::string> cancelledNativeTasks;
+    loadQueueJsonTasks(scanned, cancelledNativeTasks);
 
     // 2) Scan raw ux0:bgdl/t/*/d0.pdb for live native BGDL byte progress
     SceUID dfd = sceIoDopen("ux0:bgdl/t");
@@ -3952,12 +3928,18 @@ void BgdlManager::pollNativeBgdlTasks() {
     bool completedNow = false;
     {
         VitaLockGuard lock(mutex_);
+        managedTasks_.erase(std::remove_if(managedTasks_.begin(), managedTasks_.end(),
+            [&](const DownloadTaskInfo& task) { return cancelledNativeTasks.count(task.taskId) != 0; }),
+            managedTasks_.end());
         for (auto& m : managedTasks_) {
             if (!m.isNativeBgdl) continue;
-            bool stillPresent = false;
             for (const auto& s : scanned) {
-                if ((m.nativeBgdlId != 0 && s.nativeBgdlId == m.nativeBgdlId) || s.id == m.id || s.title == m.title) {
-                    if (m.state != TaskState::Completed && s.state == TaskState::Completed) {
+                const bool knownTasks = !m.taskId.empty() && !s.taskId.empty() &&
+                                        s.taskId.rfind("bgdl_", 0) != 0;
+                const bool match = knownTasks ? m.taskId == s.taskId :
+                    ((m.nativeBgdlId != 0 && s.nativeBgdlId == m.nativeBgdlId) || s.id == m.id || s.title == m.title);
+                if (match) {
+                    if (s.state == TaskState::Completed && (m.state != s.state || m.statusText != s.statusText)) {
                         completedNow = true;
                     }
                     m.downloadedBytes = s.downloadedBytes;
@@ -3966,15 +3948,8 @@ void BgdlManager::pollNativeBgdlTasks() {
                     m.statusText = s.statusText;
                     m.speedLabel = s.speedLabel;
                     m.state = s.state;
-                    stillPresent = true;
                     break;
                 }
-            }
-            if (!stillPresent && m.state == TaskState::DownloadingNativeBgdl) {
-                m.progressPct = 100;
-                m.state = TaskState::Completed;
-                m.statusText = "Completado en LiveArea";
-                completedNow = true;
             }
         }
         nativeBgdlTasks_.swap(scanned);
@@ -4003,13 +3978,21 @@ std::vector<DownloadTaskInfo> BgdlManager::getTasksSnapshot() const {
 
 bool BgdlManager::findTaskForGame(const std::string& gameId, DownloadTaskInfo& out) const {
     VitaLockGuard lock(mutex_);
-    for (const auto& t : managedTasks_) {
-        if (t.id == gameId) {
-            out = t;
-            return true;
+    const std::string dataId = gameId + "_data";
+    const DownloadTaskInfo* inactive = nullptr;
+    for (const auto* tasks : {&managedTasks_, &nativeBgdlTasks_}) {
+        for (const auto& task : *tasks) {
+            if (task.id != gameId && task.id != dataId) continue;
+            if (task.state != TaskState::Completed && task.state != TaskState::Failed) {
+                out = task;
+                return true;
+            }
+            if (!inactive) inactive = &task;
         }
     }
-    return false;
+    if (!inactive) return false;
+    out = *inactive;
+    return true;
 }
 
 bool BgdlManager::hasActiveDownloads() const {

@@ -109,6 +109,7 @@ struct DaemonHttpStream {
     int chunked;
     uint64_t chunkRem;
     int chunkEof;
+    char validator[160];
     br_ssl_client_context sc;
     NoVerifyX509 x509;
     br_sslio_context ioc;
@@ -189,6 +190,50 @@ static uint64_t parse_u64(const char* s) {
         ++s;
     }
     return v;
+}
+
+/* Parse an unsigned decimal field and leave the cursor on its delimiter. */
+static int read_range_number(const char** cursor, uint64_t* value) {
+    const char* p = *cursor;
+    if (*p < '0' || *p > '9') return 0;
+    uint64_t result = 0;
+    while (*p >= '0' && *p <= '9') {
+        unsigned digit = (unsigned)(*p++ - '0');
+        if (result > (UINT64_MAX - digit) / 10) return 0;
+        result = result * 10 + digit;
+    }
+    *cursor = p;
+    *value = result;
+    return 1;
+}
+
+static int validate_content_range(const char* request, const char* response,
+                                  uint64_t* contentLen, uint64_t* totalLen) {
+    if (!response || strncmp(request, "bytes=", 6) != 0) return 0;
+    request += 6;
+    uint64_t requestedStart, requestedEnd = 0;
+    if (!read_range_number(&request, &requestedStart) || *request++ != '-') return 0;
+    int bounded = *request != '\0';
+    if (bounded && (!read_range_number(&request, &requestedEnd) || *request != '\0')) return 0;
+
+    response += sizeof("\ncontent-range:") - 1;
+    while (*response == ' ' || *response == '\t') ++response;
+    if (strncmp(response, "bytes ", 6) != 0) return 0;
+    response += 6;
+
+    uint64_t start, end, total;
+    if (!read_range_number(&response, &start) || *response++ != '-' ||
+        !read_range_number(&response, &end) || *response++ != '/' ||
+        !read_range_number(&response, &total)) return 0;
+    while (*response == ' ' || *response == '\t') ++response;
+    if (*response != '\r' || start != requestedStart || end < start || end >= total) return 0;
+
+    uint64_t expectedEnd = bounded && requestedEnd < total ? requestedEnd : total - 1;
+    uint64_t length = end - start + 1;
+    if (end != expectedEnd || (*contentLen && *contentLen != length)) return 0;
+    *contentLen = length;
+    *totalLen = total;
+    return 1;
 }
 
 static int parse_url(const char* url, int* isTls, char* host, size_t hostCap,
@@ -484,7 +529,10 @@ DaemonHttpStream* daemon_http_open_ex(const char* url,
         size_t hdrLen = 0;
         const char* hdrEnd = NULL;
         while (hdrLen + 1 < hdrCap) {
-            int r = raw_read(s, hdrBuf + hdrLen, hdrCap - 1 - hdrLen);
+            /* The read that completes the headers can also contain body bytes. */
+            size_t readCap = hdrCap - 1 - hdrLen;
+            if (readCap > sizeof(s->preBuf)) readCap = sizeof(s->preBuf);
+            int r = raw_read(s, hdrBuf + hdrLen, readCap);
             if (r <= 0) break;
             hdrLen += (size_t)r;
             hdrBuf[hdrLen] = '\0';
@@ -549,18 +597,43 @@ DaemonHttpStream* daemon_http_open_ex(const char* url,
         if (clHdr) cl = parse_u64(clHdr + 16);
 
         const char* crHdr = find_ci(hdrBuf, "\ncontent-range:");
-        if (crHdr) {
+        if (rangeHdr && status >= 200 && status < 300 &&
+            (status != 206 || !validate_content_range(rangeHdr, crHdr, &cl, &tot))) {
+            sceKernelFreeMemBlock(hdrUid);
+            daemon_http_close(s);
+            if (outErr) *outErr = -20;
+            return NULL;
+        }
+        if (!rangeHdr && crHdr) {
             const char* crEnd = strchr(crHdr + 15, '\n');
-            const char* sl = strchr(crHdr + 15, '/');
-            if (sl && (!crEnd || sl < crEnd)) {
-                tot = parse_u64(sl + 1);
-            }
+            const char* slash = strchr(crHdr + 15, '/');
+            if (slash && (!crEnd || slash < crEnd)) tot = parse_u64(slash + 1);
         }
         if (tot == 0 && status == 200 && cl > 0) tot = cl;
 
         const char* teHdr = find_ci(hdrBuf, "\ntransfer-encoding:");
         if (teHdr && find_ci(teHdr, "chunked") != NULL) {
             s->chunked = 1;
+        }
+
+        const char* validator = find_ci(hdrBuf, "\netag:");
+        if (validator) {
+            validator += sizeof("\netag:") - 1;
+            while (*validator == ' ' || *validator == '\t') ++validator;
+            if (*validator != '"') validator = NULL;
+        }
+        if (!validator) {
+            validator = find_ci(hdrBuf, "\nlast-modified:");
+            if (validator) {
+                validator += sizeof("\nlast-modified:") - 1;
+                while (*validator == ' ' || *validator == '\t') ++validator;
+            }
+        }
+        if (validator) {
+            const char* end = strchr(validator, '\r');
+            if (end && end > validator && (size_t)(end - validator) < sizeof(s->validator)) {
+                sceClibMemcpy(s->validator, validator, (size_t)(end - validator));
+            }
         }
 
         sceKernelFreeMemBlock(hdrUid);
@@ -585,6 +658,10 @@ DaemonHttpStream* daemon_http_open(const char* url,
                                    uint64_t* outTotalLen) {
     return daemon_http_open_ex(url, method, rangeHdr, outErr, outStatus,
                                outContentLen, outTotalLen, NULL, 0);
+}
+
+const char* daemon_http_validator(const DaemonHttpStream* s) {
+    return s->validator;
 }
 
 int daemon_http_read(DaemonHttpStream* s, void* buf, size_t len) {

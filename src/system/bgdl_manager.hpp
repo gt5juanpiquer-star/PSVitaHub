@@ -25,7 +25,8 @@ enum class TaskState : int {
     ExtractingData = 3,
     InstallingLiveArea = 4,
     Completed = 5,
-    Failed = 6
+    Failed = 6,
+    Preparing = 7
 };
 
 struct DownloadTaskInfo {
@@ -151,6 +152,9 @@ private:
 
     // Background post-BGDL installer & async enqueue worker thread
     static int workerThreadEntry(SceSize args, void* argp);
+    void handoffReadyPackages(uint64_t freeBytes);
+    std::string prepareNativeRif(const std::string& zrif, const std::string& contentId,
+                                 const std::string& titleId, bool pspOrPs1);
     void workerLoop();
     void processAsyncEnqueueJob(const InternalJob& job);
     void installPluginJob(const CatalogEntry& entry);
@@ -206,6 +210,7 @@ private:
     bool nativeBgdlReady_ = false;
     bool daemonProxyAlive_ = false;
     bool externalDaemonProxy_ = false;
+    std::atomic<int> connectedDaemonVersion_{0};
     void* nativeDownloadClass_ = nullptr;
 
     static int proxyThreadEntry(SceSize args, void* argp);
@@ -220,7 +225,9 @@ private:
                                 const std::string& resolvedUrl,
                                 uint64_t expectedBytes,
                                 std::string& outToastMessage);
-    void loadQueueJsonTasks(std::vector<DownloadTaskInfo>& outTasks);
+    void loadQueueJsonTasks(std::vector<DownloadTaskInfo>& outTasks,
+                            std::unordered_set<std::string>& cancelledNativeTasks);
+    std::unordered_map<std::string, unsigned> missingNativeTaskPolls_;
 };
 
 } // namespace ps5

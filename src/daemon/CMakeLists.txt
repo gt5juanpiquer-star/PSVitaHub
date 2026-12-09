@@ -14,6 +14,7 @@ file(GLOB_RECURSE BEARSSL_SOURCES
 # - Uses ONLY SceShell-resident SceLibKernel + SceIofilemgr + SceSysmem + SceSysmodule + taihen
 set(DAEMON_SOURCES
   daemon_main.c
+  ${CMAKE_SOURCE_DIR}/src/common/native_bgdl.c
   daemon_libc_shim.c
   daemon_tls_http.c
   ${CMAKE_SOURCE_DIR}/third_party/minizip/ioapi.c

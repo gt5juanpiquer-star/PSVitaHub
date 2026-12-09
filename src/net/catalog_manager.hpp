@@ -4,6 +4,7 @@
 #include <psp2/kernel/threadmgr.h>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -20,6 +21,15 @@ enum class PlatformKind : int {
     Plugin = 6,
     Emulator = 7,
     Rom = 8
+};
+
+struct CatalogEntry;
+
+struct CatalogPage {
+    size_t offset = 0;
+    size_t total = 0;
+    std::string sourceName;
+    std::function<bool(const CatalogEntry&, const CatalogEntry&)> less;
 };
 
 struct CatalogLink {
@@ -237,6 +247,7 @@ public:
     ~CatalogManager();
 
     void startAsyncSync(bool forceRefresh = false);
+    void setGameHubOpen(bool open) { gameHubOpen_.store(open); }
     void forceReloadVitaDb();
     void shutdown();
 
@@ -245,20 +256,20 @@ public:
     // Thread-safe catalog queries (returns shared copies for UI rendering)
     std::vector<CatalogEntry> getRowMustSee(size_t maxItems = 12) const;
     std::vector<CatalogEntry> getRowVitaFeatured(size_t maxItems = 40) const;
-    std::vector<CatalogEntry> getRowPortsAndHomebrew(size_t maxItems = SIZE_MAX) const;
-    std::vector<CatalogEntry> getRowUtilities(size_t maxItems = SIZE_MAX) const;
-    std::vector<CatalogEntry> getRowPlugins(size_t maxItems = SIZE_MAX) const;
-    std::vector<CatalogEntry> getRowEmulators(size_t maxItems = SIZE_MAX) const;
-    std::vector<CatalogEntry> getRowRoms(const std::string& systemFilter = "", size_t maxItems = SIZE_MAX) const;
+    std::vector<CatalogEntry> getRowPortsAndHomebrew(size_t maxItems = SIZE_MAX, CatalogPage* page = nullptr) const;
+    std::vector<CatalogEntry> getRowUtilities(size_t maxItems = SIZE_MAX, CatalogPage* page = nullptr) const;
+    std::vector<CatalogEntry> getRowPlugins(size_t maxItems = SIZE_MAX, CatalogPage* page = nullptr) const;
+    std::vector<CatalogEntry> getRowEmulators(size_t maxItems = SIZE_MAX, CatalogPage* page = nullptr) const;
+    std::vector<CatalogEntry> getGamesForEmulator(const std::string& systemFilter, size_t maxItems, CatalogPage* page) const;
     std::vector<CatalogEntry> getRowClassicsPspPs1(size_t maxItems = 40) const;
-    std::vector<CatalogEntry> getFiltered(int platformFilter, size_t maxItems = SIZE_MAX) const;
-    std::vector<CatalogEntry> getByCategoryCard(const std::string& categoryKey, size_t maxItems = SIZE_MAX) const;
+    std::vector<CatalogEntry> getFiltered(int platformFilter, size_t maxItems = SIZE_MAX, CatalogPage* page = nullptr) const;
+    std::vector<CatalogEntry> getByCategoryCard(const std::string& categoryKey, size_t maxItems = SIZE_MAX, CatalogPage* page = nullptr) const;
     std::vector<CatalogEntry> getExploreFiltered(const std::string& platformKey,
                                                  const std::string& genreKey,
-                                                 size_t maxItems = SIZE_MAX) const;
+                                                 size_t maxItems = SIZE_MAX, CatalogPage* page = nullptr) const;
     std::vector<CatalogEntry> getFavoritesList(size_t maxItems = SIZE_MAX) const;
-    std::vector<CatalogEntry> getBySourceFilter(const std::string& sourceName, size_t maxItems = SIZE_MAX) const;
-    std::vector<CatalogEntry> search(const std::string& query, size_t maxItems = SIZE_MAX) const;
+    std::vector<CatalogEntry> getBySourceFilter(const std::string& sourceName, size_t maxItems = SIZE_MAX, CatalogPage* page = nullptr) const;
+    std::vector<CatalogEntry> search(const std::string& query, size_t maxItems = SIZE_MAX, CatalogPage* page = nullptr) const;
     std::vector<std::pair<std::string, std::string>> getAllCoverPairs() const;
     bool findById(const std::string& id, CatalogEntry& out) const;
     bool findPluginByFilename(const std::string& filename, CatalogEntry& out) const;
@@ -276,6 +287,8 @@ private:
     static int syncThreadEntry(SceSize args, void* argp);
     void runSync();
 
+    bool downloadFileAttempt(const std::string& url, const std::string& destPath,
+                             FeedSyncMeta& meta, bool& changed, bool& yielded);
     bool downloadFileToDiskConditional(const std::string& url,
                                        const std::string& destPath,
                                        FeedSyncMeta& inOutMeta,
@@ -303,6 +316,7 @@ private:
     SceUID threadId_ = -1;
     std::atomic<bool> syncRunning_{false};
     std::atomic<bool> stopRequested_{false};
+    std::atomic<bool> gameHubOpen_{false};
     std::atomic<bool> forceRefresh_{false};
 };
 

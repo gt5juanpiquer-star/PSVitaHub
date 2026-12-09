@@ -78,8 +78,7 @@ void ReviewsManager::init() {
 void ReviewsManager::shutdown() {
     running_ = false;
     if (threadId_ >= 0) {
-        SceUInt timeout = 1500000;
-        sceKernelWaitThreadEnd(threadId_, nullptr, &timeout);
+        sceKernelWaitThreadEnd(threadId_, nullptr, nullptr);
         sceKernelDeleteThread(threadId_);
         threadId_ = -1;
     }
@@ -113,12 +112,26 @@ std::string ReviewsManager::getNickname() const {
     return nickname_;
 }
 
+// The API counts UTF-16 units. Never split an encoded character at the limit.
+static void limitReviewText(std::string& value, size_t limit) {
+    size_t i = 0, used = 0;
+    while (i < value.size()) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        const size_t width = c < 0x80 ? 1 : (c < 0xe0 ? 2 : (c < 0xf0 ? 3 : 4));
+        const size_t units = width == 4 ? 2 : 1;
+        if (width > value.size() - i || units > limit - used) break;
+        i += width;
+        used += units;
+    }
+    value.resize(i);
+}
+
 void ReviewsManager::setNickname(const std::string& nick) {
     VitaLockGuard lock(mutex_);
     std::string cleaned = nick;
     while (!cleaned.empty() && std::isspace(static_cast<unsigned char>(cleaned.back()))) cleaned.pop_back();
     while (!cleaned.empty() && std::isspace(static_cast<unsigned char>(cleaned.front()))) cleaned.erase(cleaned.begin());
-    if (cleaned.size() > 24) cleaned.resize(24);
+    limitReviewText(cleaned, 24);
     nickname_ = cleaned.empty() ? "VitaPlayer" : cleaned;
     saveProfileLocked();
 }
@@ -138,7 +151,7 @@ void ReviewsManager::loadProfile() {
         size_t nl = content.find_first_of("\r\n", p);
         std::string nick = (nl == std::string::npos) ? content.substr(p) : content.substr(p, nl - p);
         if (!nick.empty()) {
-            if (nick.size() > 24) nick.resize(24);
+            limitReviewText(nick, 24);
             nickname_ = nick;
         }
     }
@@ -155,6 +168,7 @@ void ReviewsManager::loadProfile() {
 
 void ReviewsManager::saveProfileLocked() const {
     std::string out = "nickname=" + nickname_ + "\n";
+    if (apiBaseUrl_ != DEFAULT_REVIEWS_API_URL) out += "api_url=" + apiBaseUrl_ + "\n";
     SceUID fd = sceIoOpen(kProfilePath, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (fd >= 0) {
         sceIoWrite(fd, out.data(), static_cast<SceSize>(out.size()));
@@ -162,38 +176,70 @@ void ReviewsManager::saveProfileLocked() const {
     }
 }
 
-ItemReviewsData ReviewsManager::getCachedReviews(const std::string& itemId) const {
+static std::string reviewsCacheKey(const std::string& item, const std::string& lang) {
+    return item + "|" + (lang.empty() ? "all" : lang);
+}
+
+ItemReviewsData ReviewsManager::getCachedReviews(const std::string& itemId, const std::string& lang,
+                                                  size_t maxComments) const {
     VitaLockGuard lock(mutex_);
-    auto it = cache_.find(itemId);
-    if (it != cache_.end()) return it->second;
-    ItemReviewsData empty;
-    empty.itemId = itemId;
-    return empty;
+    ItemReviewsData result;
+    result.itemId = itemId;
+    const auto it = cache_.find(reviewsCacheKey(itemId, lang));
+    if (it == cache_.end()) return result;
+    const auto& cached = it->second;
+    result.avgRating = cached.avgRating;
+    result.voteCount = cached.voteCount;
+    for (int i = 0; i < 5; ++i) result.histogram[i] = cached.histogram[i];
+    result.loaded = cached.loaded;
+    result.loading = cached.loading;
+    result.comments.assign(cached.comments.begin(),
+                           cached.comments.begin() + std::min(maxComments, cached.comments.size()));
+    return result;
 }
 
 void ReviewsManager::fetchReviewsAsync(const std::string& itemId, const std::string& langFilter) {
     if (itemId.empty()) return;
-    loadItemCacheFromDisk(itemId);
     VitaLockGuard lock(mutex_);
-    cache_[itemId].itemId = itemId;
-    cache_[itemId].loading = true;
+    cancelFetchLocked();
     fetchItemId_ = itemId;
     fetchLang_ = langFilter.empty() ? "all" : langFilter;
+    auto& cached = cache_[reviewsCacheKey(itemId, fetchLang_)];
+    cached.itemId = itemId;
+    cached.loading = true;
     hasPendingFetch_ = true;
 }
 
-void ReviewsManager::submitReviewAsync(const std::string& itemId,
+void ReviewsManager::cancelFetch() {
+    VitaLockGuard lock(mutex_);
+    cancelFetchLocked();
+}
+
+void ReviewsManager::cancelFetchLocked() {
+    ++fetchGeneration_;
+    if (!fetchItemId_.empty()) {
+        auto old = cache_.find(reviewsCacheKey(fetchItemId_, fetchLang_));
+        if (old != cache_.end()) old->second.loading = false;
+    }
+    fetchItemId_.clear();
+    hasPendingFetch_ = false;
+}
+
+bool ReviewsManager::submitReviewAsync(const std::string& itemId,
                                        int rating,
                                        const std::string& lang,
                                        const std::string& comment) {
-    if (itemId.empty()) return;
+    if (itemId.empty()) return false;
     VitaLockGuard lock(mutex_);
+    if (submitStatus_.pending) return false;
     submitItemId_ = itemId;
     submitRating_ = std::max(1, std::min(5, rating));
     submitLang_ = lang.empty() ? "en" : lang;
-    submitComment_ = comment.size() > 280 ? comment.substr(0, 280) : comment;
+    submitComment_ = comment;
+    limitReviewText(submitComment_, 280);
     hasPendingSubmit_ = true;
-    submitStatus_ = ReviewSubmitStatus{true, false, false, ""};
+    submitStatus_ = ReviewSubmitStatus{true, false, false, "", itemId};
+    return true;
 }
 
 ReviewSubmitStatus ReviewsManager::pollSubmitStatus() {
@@ -205,13 +251,15 @@ ReviewSubmitStatus ReviewsManager::pollSubmitStatus() {
     return st;
 }
 
-void ReviewsManager::loadItemCacheFromDisk(const std::string& itemId) {
+void ReviewsManager::loadItemCacheFromDisk(const std::string& itemId, const std::string& lang,
+                                          unsigned generation) {
+    const std::string key = reviewsCacheKey(itemId, lang);
     {
         VitaLockGuard lock(mutex_);
-        auto it = cache_.find(itemId);
+        auto it = cache_.find(key);
         if (it != cache_.end() && it->second.loaded) return;
     }
-    const std::string path = std::string(kCacheDir) + "/" + sanitizeFilename(itemId) + ".json";
+    const std::string path = std::string(kCacheDir) + "/" + sanitizeFilename(key) + ".json";
     SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
     if (fd < 0) return;
     std::string raw;
@@ -226,12 +274,14 @@ void ReviewsManager::loadItemCacheFromDisk(const std::string& itemId) {
     ItemReviewsData parsed;
     if (parseReviewsJson(itemId, raw, parsed)) {
         VitaLockGuard lock(mutex_);
-        cache_[itemId] = std::move(parsed);
+        if (generation != fetchGeneration_.load()) return;
+        parsed.loading = true;
+        cache_[key] = std::move(parsed);
     }
 }
 
-void ReviewsManager::saveItemCacheToDisk(const std::string& itemId, const std::string& rawJson) const {
-    const std::string path = std::string(kCacheDir) + "/" + sanitizeFilename(itemId) + ".json";
+void ReviewsManager::saveItemCacheToDisk(const std::string& key, const std::string& rawJson) const {
+    const std::string path = std::string(kCacheDir) + "/" + sanitizeFilename(key) + ".json";
     SceUID fd = sceIoOpen(path.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (fd >= 0) {
         sceIoWrite(fd, rawJson.data(), static_cast<SceSize>(rawJson.size()));
@@ -313,7 +363,7 @@ void ReviewsManager::workerLoop() {
                 {"lang", sLang},
                 {"comment", sComment}
             };
-            std::string bodyStr = bodyObj.dump();
+            std::string bodyStr = bodyObj.dump(-1, ' ', false, Json::error_handler_t::replace);
             std::string resp;
             long httpCode = 0;
 
@@ -329,8 +379,15 @@ void ReviewsManager::workerLoop() {
                 curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
                 curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
                 curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+                curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+                curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &running_);
+                curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+                    +[](void* flag, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+                        return !static_cast<const std::atomic<bool>*>(flag)->load();
+                    });
+                curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
                 curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeStrCb);
                 curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
                 CURLcode r = curl_easy_perform(curl);
@@ -356,10 +413,10 @@ void ReviewsManager::workerLoop() {
 
             {
                 VitaLockGuard lock(mutex_);
-                submitStatus_ = ReviewSubmitStatus{false, true, ok, msg};
-                if (ok) {
-                    // Trigger immediate refresh of item reviews
-                    fetchItemId_ = sItem;
+                submitStatus_ = ReviewSubmitStatus{false, true, ok, msg, sItem};
+                if (ok && fetchItemId_ == sItem) {
+                    // Refresh only if this game is still active, keeping its current language.
+                    cache_[reviewsCacheKey(fetchItemId_, fetchLang_)].loading = true;
                     hasPendingFetch_ = true;
                 }
             }
@@ -369,10 +426,12 @@ void ReviewsManager::workerLoop() {
         // 2) Process pending GET fetch
         bool doFetch = false;
         std::string fItem, fLang;
+        unsigned generation = 0;
         {
             VitaLockGuard lock(mutex_);
             if (hasPendingFetch_) {
                 doFetch = true;
+                generation = fetchGeneration_.load();
                 fItem = fetchItemId_;
                 fLang = fetchLang_;
                 hasPendingFetch_ = false;
@@ -380,6 +439,13 @@ void ReviewsManager::workerLoop() {
         }
 
         if (doFetch) {
+            const std::string key = reviewsCacheKey(fItem, fLang);
+            loadItemCacheFromDisk(fItem, fLang, generation);
+            if (generation != fetchGeneration_.load()) continue;
+            struct FetchTransfer {
+                const ReviewsManager* reviews;
+                unsigned generation;
+            } transfer{this, generation};
             std::string url = baseUrl + "/api/reviews?item_id=" + urlEncodeSimple(fItem) +
                               "&lang=" + urlEncodeSimple(fLang);
             std::string resp;
@@ -391,8 +457,17 @@ void ReviewsManager::workerLoop() {
                 curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
                 curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
                 curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+                curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+                curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
+                curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+                    +[](void* data, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+                        const auto& request = *static_cast<const FetchTransfer*>(data);
+                        return !request.reviews->running_.load() ||
+                               request.generation != request.reviews->fetchGeneration_.load();
+                    });
+                curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
                 curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeStrCb);
                 curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
                 CURLcode r = curl_easy_perform(curl);
@@ -400,14 +475,15 @@ void ReviewsManager::workerLoop() {
                 curl_easy_cleanup(curl);
             }
 
+            if (generation != fetchGeneration_.load()) continue;
             ItemReviewsData parsed;
             if (httpCode >= 200 && httpCode < 300 && parseReviewsJson(fItem, resp, parsed)) {
-                saveItemCacheToDisk(fItem, resp);
+                saveItemCacheToDisk(key, resp);
                 VitaLockGuard lock(mutex_);
-                cache_[fItem] = std::move(parsed);
+                if (generation == fetchGeneration_.load()) cache_[key] = std::move(parsed);
             } else {
                 VitaLockGuard lock(mutex_);
-                cache_[fItem].loading = false;
+                if (generation == fetchGeneration_.load()) cache_[key].loading = false;
             }
             continue;
         }

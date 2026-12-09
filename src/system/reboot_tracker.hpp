@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/vita_file_replace.hpp"
 #include "common/version.hpp"
 #include "system/queue_protocol.hpp"
 
@@ -219,7 +220,11 @@ public:
     static bool syncBundledDaemonIfNewer() {
         SceIoStat srcSt{}, dstSt{};
         if (sceIoGetstat(kBundledDaemonPath, &srcSt) < 0 || srcSt.st_size <= 0) return false;
-        if (sceIoGetstat(kInstalledDaemonPath, &dstSt) < 0) return false; // Not installed yet (handled by PluginInstaller)
+        if (sceIoGetstat(kInstalledDaemonPath, &dstSt) < 0) {
+            const std::string backup = std::string(kInstalledDaemonPath) + ".previous";
+            if (sceIoRename(backup.c_str(), kInstalledDaemonPath) < 0 ||
+                sceIoGetstat(kInstalledDaemonPath, &dstSt) < 0) return false;
+        }
 
         bool differs = (srcSt.st_size != dstSt.st_size);
         if (!differs) {
@@ -264,8 +269,7 @@ public:
             sceIoRemove(tmp.c_str());
             return false;
         }
-        sceIoRemove(kInstalledDaemonPath);
-        if (sceIoRename(tmp.c_str(), kInstalledDaemonPath) < 0) {
+        if (!replaceVitaFile(tmp, kInstalledDaemonPath)) {
             sceIoRemove(tmp.c_str());
             return false;
         }

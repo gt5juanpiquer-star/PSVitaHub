@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/vita_file_replace.hpp"
+
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
@@ -21,7 +23,16 @@ constexpr uint16_t kDaemonProxyPort = 19850;
 // Task payload kinds handled by psvitahub_daemon.suprx and eboot.bin
 constexpr const char* kKindPkg = "pkg";
 constexpr const char* kKindVpk = "vpk";
+constexpr const char* kKindInstallNotice = "install_notice";
 constexpr const char* kKindDataZip = "data_zip";
+constexpr const char* kKindRom = "rom";
+constexpr const char* kKindAutoVpk = "auto_vpk";
+constexpr const char* kKindAutoData = "auto_data_zip";
+constexpr const char* kKindAutoPkg = "auto_pkg";
+
+inline bool isAutoDownload(const std::string& kind) {
+    return kind == kKindAutoVpk || kind == kKindAutoData || kind == kKindAutoPkg;
+}
 
 struct QueueRecord {
     std::string taskId;       // Unique filesystem-safe identifier
@@ -37,6 +48,7 @@ struct QueueRecord {
     std::string bgdlFolder;   // Hex folder name inside ux0:bgdl/t/<folder>/ (e.g. "00000001")
     uint32_t bgdlId = 0;      // Native SceDownload task id
     std::string status;       // "queued" | "downloading" | "extracting" | "installing" | "completed" | "failed"
+    std::string previousVersion;  // Installed APP_VER before an update
     std::string statusText;   // Human-readable Spanish status string for UI
     uint64_t downloadedBytes = 0;
     uint64_t totalBytes = 0;
@@ -167,6 +179,7 @@ inline bool readRecordFile(const std::string& path, QueueRecord& out) {
     extractJsonString(raw, "zrif", out.zrif);
     extractJsonString(raw, "bgdl_folder", out.bgdlFolder);
     extractJsonString(raw, "status", out.status);
+    extractJsonString(raw, "previous_version", out.previousVersion);
     extractJsonString(raw, "status_text", out.statusText);
 
     uint64_t tmp = 0;
@@ -183,7 +196,7 @@ inline bool readRecordFile(const std::string& path, QueueRecord& out) {
 inline bool writeRecordAtomic(const QueueRecord& rec) {
     ensureQueueDir();
     const std::string finalPath = recordPath(rec.taskId);
-    const std::string tmpPath = finalPath + ".tmp";
+    const std::string tmpPath = finalPath + ".app.tmp";
 
     char numBuf[256];
     sceClibSnprintf(
@@ -216,6 +229,7 @@ inline bool writeRecordAtomic(const QueueRecord& rec) {
     payload += "  \"zrif\": \"" + jsonEscape(rec.zrif) + "\",\n";
     payload += "  \"bgdl_folder\": \"" + jsonEscape(rec.bgdlFolder) + "\",\n";
     payload += "  \"status\": \"" + jsonEscape(rec.status) + "\",\n";
+    payload += "  \"previous_version\": \"" + jsonEscape(rec.previousVersion) + "\",\n";
     payload += "  \"status_text\": \"" + jsonEscape(rec.statusText) + "\",\n";
     payload += numBuf;
     payload += "}\n";
@@ -229,8 +243,7 @@ inline bool writeRecordAtomic(const QueueRecord& rec) {
         return false;
     }
 
-    sceIoRemove(finalPath.c_str());
-    if (sceIoRename(tmpPath.c_str(), finalPath.c_str()) < 0) {
+    if (!replaceVitaFile(tmpPath, finalPath)) {
         sceIoRemove(tmpPath.c_str());
         return false;
     }

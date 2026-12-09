@@ -433,6 +433,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    ui.shutdownWorkers();
     updater.shutdown();
     bgm.shutdown();
     catalogs.shutdown();

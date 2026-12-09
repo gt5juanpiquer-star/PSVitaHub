@@ -39,6 +39,7 @@ struct ReviewSubmitStatus {
     bool done = false;
     bool ok = false;
     std::string message;
+    std::string itemId;
 };
 
 class ReviewsManager {
@@ -56,9 +57,10 @@ public:
     std::string getNickname() const;
     void setNickname(const std::string& nick);
 
-    ItemReviewsData getCachedReviews(const std::string& itemId) const;
+    ItemReviewsData getCachedReviews(const std::string& itemId, const std::string& lang, size_t maxComments) const;
     void fetchReviewsAsync(const std::string& itemId, const std::string& langFilter = "all");
-    void submitReviewAsync(const std::string& itemId,
+    void cancelFetch();
+    bool submitReviewAsync(const std::string& itemId,
                            int rating,
                            const std::string& lang,
                            const std::string& comment);
@@ -70,8 +72,8 @@ private:
     void initDeviceHash();
     void loadProfile();
     void saveProfileLocked() const;
-    void loadItemCacheFromDisk(const std::string& itemId);
-    void saveItemCacheToDisk(const std::string& itemId, const std::string& rawJson) const;
+    void loadItemCacheFromDisk(const std::string& itemId, const std::string& lang, unsigned generation);
+    void saveItemCacheToDisk(const std::string& key, const std::string& rawJson) const;
     bool parseReviewsJson(const std::string& itemId, const std::string& rawJson, ItemReviewsData& out) const;
 
     mutable VitaMutex mutex_;
@@ -82,6 +84,8 @@ private:
     std::unordered_map<std::string, ItemReviewsData> cache_;
 
     // Async fetch queue (latest requested item wins)
+    void cancelFetchLocked();
+    std::atomic<unsigned> fetchGeneration_{0};
     bool hasPendingFetch_ = false;
     std::string fetchItemId_;
     std::string fetchLang_ = "all";

@@ -42,7 +42,10 @@ public:
                          const std::string& knownVideoId = "");
 
     // Must be called when leaving Game Hub (stops network, SceAvPlayer, audio & GL texture)
+    void requestStop();
+    void finishStopIfReady();
     void stop();
+    void shutdown();
 
     // Must be called once per frame on the VitaGL render thread while Game Hub is open
     void updateOnRenderThread();
@@ -151,6 +154,7 @@ private:
     std::atomic<uint64_t> curTimeMs_{0};
     std::atomic<int64_t> pendingSeekDeltaMs_{0};
 
+    bool stopCleanupPending_ = false;
     SceUID workerThread_ = -1;
     SceUID audioThread_ = -1;
     SceAvPlayerHandle avHandle_ = 0;

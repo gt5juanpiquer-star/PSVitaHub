@@ -1,4 +1,5 @@
 #include "net/texture_cache.hpp"
+#include "common/vita_file_replace.hpp"
 #include "system/boot_log.hpp"
 
 #include <psp2/io/dirent.h>
@@ -22,6 +23,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <new>
 
 namespace ps5 {
@@ -147,8 +149,7 @@ void TextureCache::shutdown() {
     running_ = false;
     for (int i = 0; i < kWorkerCount; ++i) {
         if (workerThreadIds_[i] >= 0) {
-            SceUInt timeout = 2000000;
-            sceKernelWaitThreadEnd(workerThreadIds_[i], nullptr, &timeout);
+            sceKernelWaitThreadEnd(workerThreadIds_[i], nullptr, nullptr);
             sceKernelDeleteThread(workerThreadIds_[i]);
             workerThreadIds_[i] = -1;
         }
@@ -295,6 +296,8 @@ GLuint TextureCache::requestTexture(const std::string& cacheKey,
         return it->second.texId;
     }
 
+    if (!foregroundTextures_.empty() && !foregroundTextures_.count(cacheKey)) return 0;
+
     // 2) Instant secondary RAM RGBA cache hit (0 ms network, 0 ms CPU decode; max 1 GPU upload/frame)
     auto ramIt = ramRgbaCache_.find(cacheKey);
     if (ramIt != ramRgbaCache_.end() && uploadsThisFrame_ < 2) {
@@ -313,14 +316,23 @@ GLuint TextureCache::requestTexture(const std::string& cacheKey,
         }
     }
 
-    if (failedKeys_.count(cacheKey) || pendingHigh_.count(cacheKey)) {
+    if (!canRetryTexture(cacheKey) || pendingHigh_.count(cacheKey)) {
         return 0;
     }
 
     pendingHigh_.insert(cacheKey);
-    pendingPrefetch_.erase(cacheKey);
     {
         VitaLockGuard lock(queueMutex_);
+        if (pendingPrefetch_.erase(cacheKey)) {
+            const auto queued = std::find_if(prefetchQueue_.begin(), prefetchQueue_.end(),
+                [&](const DownloadJob& job) { return job.key == cacheKey; });
+            if (queued == prefetchQueue_.end()) {
+                pendingPrefetch_.insert(cacheKey);
+                pendingHigh_.erase(cacheKey);
+                return 0;
+            }
+            prefetchQueue_.erase(queued);
+        }
         if (highPriorityQueue_.size() >= 64) {
             pendingHigh_.erase(highPriorityQueue_.back().key);
             highPriorityQueue_.pop_back();
@@ -382,12 +394,21 @@ bool TextureCache::isUserInteractingRecently() const {
     return (now >= last) && ((now - last) < 1500000ULL); // 1.5s quiet window after any button/touch input
 }
 
+bool TextureCache::canRetryTexture(const std::string& key) {
+    auto retry = retryAfterFrame_.find(key);
+    if (retry == retryAfterFrame_.end()) return true;
+    if (retry->second > frameCounter_) return false;
+    retryAfterFrame_.erase(retry);
+    return true;
+}
+
 void TextureCache::saveDiskCacheIndexUnlocked() {
+    VitaLockGuard fileLock(indexFileMutex_);
     // Snapshot keys in < 0.2ms under lock, then perform ALL serialization + SD2Vita I/O lock-free!
     std::vector<std::string> snapshot;
     {
         VitaLockGuard lock(queueMutex_);
-        if (!indexDirty_ && diskCachedKeys_.empty()) return;
+        if (!indexDirty_) return;
         snapshot.reserve(diskCachedKeys_.size());
         for (const auto& k : diskCachedKeys_) {
             if (!k.empty() && k.size() <= 128) snapshot.push_back(k);
@@ -416,15 +437,14 @@ void TextureCache::saveDiskCacheIndexUnlocked() {
     const std::string tmpPath = std::string(kDiskIndexPath) + ".tmp";
     SceUID fd = sceIoOpen(tmpPath.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (fd >= 0) {
-        int wr = sceIoWrite(fd, out.data(), static_cast<SceSize>(out.size()));
-        sceIoClose(fd);
-        if (wr == static_cast<int>(out.size())) {
-            sceIoRemove(kDiskIndexPath);
-            sceIoRename(tmpPath.c_str(), kDiskIndexPath);
-        } else {
-            sceIoRemove(tmpPath.c_str());
-        }
+        const int written = sceIoWrite(fd, out.data(), static_cast<SceSize>(out.size()));
+        const int closed = sceIoClose(fd);
+        if (written == static_cast<int>(out.size()) && closed >= 0 &&
+            replaceVitaFile(tmpPath, kDiskIndexPath)) return;
+        sceIoRemove(tmpPath.c_str());
     }
+    VitaLockGuard lock(queueMutex_);
+    indexDirty_ = true;
 }
 
 void TextureCache::scanExistingDiskCache() {
@@ -452,7 +472,7 @@ void TextureCache::scanExistingDiskCache() {
 void TextureCache::seedBackgroundCatalogPrefetch(const std::vector<std::pair<std::string, std::string>>& items,
                                                  bool forceRefresh) {
     if (forceRefresh) {
-        failedKeys_.clear();
+        retryAfterFrame_.clear();
         sceIoRemove(kDiskIndexPath);
     }
 
@@ -510,6 +530,28 @@ CoverPrefetchProgress TextureCache::getBackgroundPrefetchProgress() const {
     return p;
 }
 
+void TextureCache::setForegroundTextures(std::unordered_set<std::string> keys) {
+    VitaLockGuard lock(queueMutex_);
+    foregroundTextures_.swap(keys);
+    if (foregroundTextures_.empty()) return;
+
+    ++foregroundGeneration_;
+    for (auto it = uploadQueue_.begin(); it != uploadQueue_.end();) {
+        if (foregroundTextures_.count(it->key)) {
+            ++it;
+        } else {
+            pendingHigh_.erase(it->key);
+            pendingPrefetch_.erase(it->key);
+            it = uploadQueue_.erase(it);
+        }
+    }
+}
+
+void TextureCache::addForegroundTexture(const std::string& key) {
+    VitaLockGuard lock(queueMutex_);
+    foregroundTextures_.insert(key);
+}
+
 void TextureCache::prefetchTexture(const std::string& cacheKey,
                                    const std::string& url,
                                    bool isCoverSquare) {
@@ -527,12 +569,12 @@ void TextureCache::prefetchTexture(const std::string& cacheKey,
         return;
     }
 
-    if (failedKeys_.count(cacheKey) || pendingHigh_.count(cacheKey) || pendingPrefetch_.count(cacheKey)) {
+    if (!canRetryTexture(cacheKey) || pendingHigh_.count(cacheKey) || pendingPrefetch_.count(cacheKey)) {
         return;
     }
 
     VitaLockGuard lock(queueMutex_);
-    if (prefetchQueue_.size() >= 180) {
+    if (prefetchQueue_.size() >= 180 && !foregroundTextures_.count(cacheKey)) {
         return;
     }
     pendingPrefetch_.insert(cacheKey);
@@ -553,6 +595,7 @@ void TextureCache::processUploads(int maxPerFrame) {
         }
 
         if (img.rgba.empty() || img.width <= 0 || img.height <= 0) {
+            retryAfterFrame_[img.key] = frameCounter_ + 300;
             pendingHigh_.erase(img.key);
             pendingPrefetch_.erase(img.key);
             continue;
@@ -612,7 +655,7 @@ int TextureCache::workerThreadEntry(SceSize args, void* argp) {
 }
 
 void TextureCache::workerLoop(int workerIndex) {
-    (void)workerIndex;
+    TransferContext transfer{this};
 
     // One persistent CURL handle per worker reusing Keep-Alive TLS connections via CURLSH
     CURL* curl = curl_easy_init();
@@ -622,8 +665,16 @@ void TextureCache::workerLoop(int workerIndex) {
         curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 4L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 16L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+            +[](void* flag, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+                const auto& transfer = *static_cast<const TransferContext*>(flag);
+                return transfer.cache->running_.load() && !transfer.interrupted() ? 0 : 1;
+            });
+        curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
         curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 0L);
@@ -639,28 +690,28 @@ void TextureCache::workerLoop(int workerIndex) {
         bool hasJob = false;
         bool isHigh = false;
         bool isDiskOnlyBg = false;
-        bool uploadFull = false;
         {
             VitaLockGuard lock(queueMutex_);
-            if (!highPriorityQueue_.empty()) {
-                if (uploadQueue_.size() >= kMaxUploadQueue) {
-                    uploadFull = true;
-                } else {
-                    job = std::move(highPriorityQueue_.front());
-                    highPriorityQueue_.pop_front();
-                    hasJob = true;
-                    isHigh = true;
+            transfer.foregroundGeneration = foregroundGeneration_.load();
+            const bool foregroundOnly = !foregroundTextures_.empty();
+            auto takeTexture = [&](std::deque<DownloadJob>& queue) {
+                if (uploadQueue_.size() >= kMaxUploadQueue) return false;
+                auto next = queue.begin();
+                if (foregroundOnly) {
+                    next = std::find_if(next, queue.end(), [&](const DownloadJob& candidate) {
+                        return foregroundTextures_.count(candidate.key) != 0;
+                    });
                 }
-            } else if (!prefetchQueue_.empty()) {
-                if (uploadQueue_.size() >= kMaxUploadQueue) {
-                    uploadFull = true;
-                } else {
-                    job = std::move(prefetchQueue_.front());
-                    prefetchQueue_.pop_front();
-                    hasJob = true;
-                    isHigh = false;
-                }
-            } else if (!bgCatalogQueue_.empty() && workerIndex == 2 &&
+                if (next == queue.end()) return false;
+                job = std::move(*next);
+                queue.erase(next);
+                return true;
+            };
+            isHigh = takeTexture(highPriorityQueue_);
+            if (isHigh || takeTexture(prefetchQueue_)) {
+                hasJob = true;
+            } else if (!foregroundOnly && highPriorityQueue_.empty() && prefetchQueue_.empty() &&
+                       !bgCatalogQueue_.empty() && workerIndex == 2 &&
                        !bgPrefetchPaused_.load() && !isUserInteractingRecently()) {
                 // Dedicated lowest-priority background disk pre-cacher on CPU 2 ONLY:
                 // automatically yields for 1.5s whenever user navigates so 60 FPS input has 0% contention!
@@ -671,7 +722,7 @@ void TextureCache::workerLoop(int workerIndex) {
             }
         }
 
-        if (uploadFull || !hasJob) {
+        if (!hasJob) {
             sceKernelDelayThread(24 * 1000); // 24 ms idle / backpressure sleep
             continue;
         }
@@ -679,11 +730,29 @@ void TextureCache::workerLoop(int workerIndex) {
         ReadyImage img;
         bool ok = false;
         try {
-            ok = loadFromCacheOrDownload(curl, job, img, isDiskOnlyBg);
+            ok = loadFromCacheOrDownload(curl, job, img, isDiskOnlyBg, transfer);
         } catch (...) {
             ok = false;
         }
-        if (isDiskOnlyBg) {
+        {
+            VitaLockGuard lock(queueMutex_);
+            if (transfer.interrupted()) {
+                auto& queue = isDiskOnlyBg ? bgCatalogQueue_ : (isHigh ? highPriorityQueue_ : prefetchQueue_);
+                queue.push_front(std::move(job));
+                continue;
+            }
+
+            if (!isDiskOnlyBg) {
+                if (!ok) img.key = job.key; // Clear the pending mark on the UI thread.
+                if (isHigh) {
+                    uploadQueue_.push_front(std::move(img));
+                } else {
+                    uploadQueue_.push_back(std::move(img));
+                }
+                continue;
+            }
+        }
+        {
             const size_t doneNow = bgPrefetchDone_.fetch_add(1) + 1;
             const size_t totNow = bgPrefetchTotal_.load();
             bool shouldSaveNow = false;
@@ -699,21 +768,6 @@ void TextureCache::workerLoop(int workerIndex) {
             }
             // Gentle 55ms yield on CPU 2 so SD2Vita & main UI stay locked at 60 FPS
             sceKernelDelayThread(55 * 1000);
-            continue;
-        }
-        if (ok) {
-            VitaLockGuard lock(queueMutex_);
-            if (isHigh) {
-                uploadQueue_.push_front(std::move(img));
-            } else {
-                uploadQueue_.push_back(std::move(img));
-            }
-        } else {
-            // Notify UI thread by clearing pending on failure
-            VitaLockGuard lock(queueMutex_);
-            ReadyImage emptyImg;
-            emptyImg.key = job.key;
-            uploadQueue_.push_back(std::move(emptyImg));
         }
     }
 
@@ -736,14 +790,16 @@ bool TextureCache::downloadToBuffer(CURL* curlHandle, const std::string& url, st
     return (res == CURLE_OK && httpCode >= 200 && httpCode < 300 && outBytes.size() > 64);
 }
 
-bool TextureCache::loadFromCacheOrDownload(CURL* curlHandle, const DownloadJob& job, ReadyImage& out, bool diskOnly) {
+bool TextureCache::loadFromCacheOrDownload(CURL* curlHandle, const DownloadJob& job, ReadyImage& out, bool diskOnly, const TransferContext& transfer) {
+    if (transfer.interrupted()) return false;
     const std::string skey = sanitizeKey(job.key);
     const std::string jpgPath = std::string(kDiskCacheDir) + "/" + skey + ".jpg";
     const std::string legacyPngPath = std::string(kDiskCacheDir) + "/" + skey + ".png";
     std::vector<uint8_t> rawFile;
     bool loadedFromDisk = false;
 
-    auto tryLoadFile = [&](const std::string& p) -> bool {
+    auto tryLoadFile = [&](const std::string& p, bool jpeg) -> bool {
+        VitaLockGuard fileLock(imageFileMutex_);
         SceUID fd = sceIoOpen(p.c_str(), SCE_O_RDONLY, 0);
         if (fd < 0) return false;
         SceIoStat st{};
@@ -751,8 +807,12 @@ bool TextureCache::loadFromCacheOrDownload(CURL* curlHandle, const DownloadJob& 
         if (sceIoGetstat(p.c_str(), &st) >= 0 && st.st_size > 64 && st.st_size < 2 * 1024 * 1024) {
             rawFile.resize(static_cast<size_t>(st.st_size));
             int n = sceIoRead(fd, rawFile.data(), static_cast<SceSize>(rawFile.size()));
-            if (n == static_cast<int>(rawFile.size())) ok = true;
-            else rawFile.clear();
+            ok = n == static_cast<int>(rawFile.size());
+            if (ok && jpeg) {
+                // Older builds could leave a truncated JPEG marked as cached.
+                ok = rawFile[rawFile.size() - 2] == 0xff && rawFile.back() == 0xd9;
+            }
+            if (!ok) rawFile.clear();
         }
         sceIoClose(fd);
         return ok;
@@ -766,8 +826,7 @@ bool TextureCache::loadFromCacheOrDownload(CURL* curlHandle, const DownloadJob& 
             indexed = (diskCachedKeys_.count(skey) > 0);
         }
         if (indexed) return true;
-        SceIoStat st{};
-        if (sceIoGetstat(jpgPath.c_str(), &st) >= 0 && st.st_size > 64) {
+        if (tryLoadFile(jpgPath, true)) {
             bool triggerSave = false;
             {
                 VitaLockGuard lock(queueMutex_);
@@ -780,18 +839,10 @@ bool TextureCache::loadFromCacheOrDownload(CURL* curlHandle, const DownloadJob& 
         }
     }
 
-    // 1) Try local SD card cache (optimized 256x256 JPEG first, then legacy PNG fallback)
-    if (!diskOnly && !job.forceOverwrite) {
-        if (tryLoadFile(jpgPath) || tryLoadFile(legacyPngPath)) {
-            loadedFromDisk = true;
-        }
-    }
-
-    // 2) Download asynchronously via persistent Keep-Alive libcurl handle
-    if (!loadedFromDisk) {
+    auto download = [&]() {
         bool downloaded = downloadToBuffer(curlHandle, job.url, rawFile);
         // Automatic fallback mirrors for PS1 covers (ps1_<TITLE_ID>) when primary URL returns 404
-        if (!downloaded && skey.rfind("ps1_", 0) == 0 && skey.size() >= 13) {
+        if (!downloaded && !transfer.interrupted() && skey.rfind("ps1_", 0) == 0 && skey.size() >= 13) {
             const std::string tid = skey.substr(4);
             std::string clean;
             for (unsigned char c : tid) {
@@ -804,7 +855,7 @@ bool TextureCache::loadFromCacheOrDownload(CURL* curlHandle, const DownloadJob& 
                 if (xlenoreUrl != job.url) {
                     downloaded = downloadToBuffer(curlHandle, xlenoreUrl, rawFile);
                 }
-                if (!downloaded) {
+                if (!downloaded && !transfer.interrupted()) {
                     const std::string hexflowUrl =
                         "https://raw.githubusercontent.com/Andiweli/HexFlow-Covers/main/Covers/PSX/" + clean + ".png";
                     if (hexflowUrl != job.url) {
@@ -813,17 +864,16 @@ bool TextureCache::loadFromCacheOrDownload(CURL* curlHandle, const DownloadJob& 
                 }
             }
         }
-        if (!downloaded) {
-            return false;
-        }
-    }
+        return downloaded;
+    };
 
-    // 3) Serialize transient CPU image decode + resize under decodeMutex_ to prevent 3x RAM spikes
+    // Serialize transient CPU image decode + resize to limit memory peaks.
     int targetW = 0;
     int targetH = 0;
     std::vector<uint8_t> finalRgba;
-    {
+    auto decode = [&]() -> bool {
         VitaLockGuard decodeLock(decodeMutex_);
+        if (transfer.interrupted()) return false;
 
         int infoW = 0, infoH = 0, infoComp = 0;
         if (!stbi_info_from_memory(rawFile.data(), static_cast<int>(rawFile.size()), &infoW, &infoH, &infoComp)) {
@@ -836,15 +886,13 @@ bool TextureCache::loadFromCacheOrDownload(CURL* curlHandle, const DownloadJob& 
         }
 
         int w = 0, h = 0, comp = 0;
-        stbi_uc* pixels = stbi_load_from_memory(
-            rawFile.data(), static_cast<int>(rawFile.size()), &w, &h, &comp, 4);
+        std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+            stbi_load_from_memory(rawFile.data(), static_cast<int>(rawFile.size()), &w, &h, &comp, 4),
+            stbi_image_free);
         // Free compressed bytes immediately before allocating resized RGBA
         std::vector<uint8_t>().swap(rawFile);
 
-        if (!pixels || w <= 0 || h <= 0) {
-            if (pixels) stbi_image_free(pixels);
-            return false;
-        }
+        if (!pixels || w <= 0 || h <= 0) return false;
 
         // Resize covers to 256x256 (or banners to max 480x272) for fast VRAM & compact JPEG disk cache
         targetW = w;
@@ -861,12 +909,18 @@ bool TextureCache::loadFromCacheOrDownload(CURL* curlHandle, const DownloadJob& 
         }
 
         if (targetW != w || targetH != h) {
-            finalRgba = resizeRgbaBilinear(pixels, w, h, targetW, targetH);
+            finalRgba = resizeRgbaBilinear(pixels.get(), w, h, targetW, targetH);
         } else {
-            finalRgba.assign(pixels, pixels + static_cast<size_t>(w * h * 4));
+            finalRgba.assign(pixels.get(), pixels.get() + static_cast<size_t>(w * h * 4));
         }
-        stbi_image_free(pixels);
+        return true;
+    };
+
+    if (!job.forceOverwrite) {
+        loadedFromDisk = (tryLoadFile(jpgPath, true) && decode()) ||
+                         (!diskOnly && tryLoadFile(legacyPngPath, false) && decode());
     }
+    if (!loadedFromDisk && (transfer.interrupted() || !download() || !decode())) return false;
 
     // 4) Save resized 256x256 optimized JPEG (quality 85%, ~18-25 KB) to SD card cache once
     if (!loadedFromDisk) {
@@ -881,21 +935,26 @@ bool TextureCache::loadFromCacheOrDownload(CURL* curlHandle, const DownloadJob& 
         encodedJpg.reserve(28 * 1024);
         stbi_write_jpg_to_func(stbiWriteToVec, &encodedJpg, targetW, targetH, 3, rgb.data(), 85);
         if (!encodedJpg.empty()) {
-            SceUID outFd = sceIoOpen(jpgPath.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
-            if (outFd >= 0) {
-                sceIoWrite(outFd, encodedJpg.data(), static_cast<SceSize>(encodedJpg.size()));
-                sceIoClose(outFd);
-                bool triggerSave = false;
-                {
-                    VitaLockGuard lock(queueMutex_);
-                    diskCachedKeys_.insert(skey);
-                    indexDirty_ = true;
-                    if (++indexUnsavedCount_ >= 100) triggerSave = true;
-                }
-                if (triggerSave) {
-                    saveDiskCacheIndexUnlocked();
+            bool triggerSave = false;
+            {
+                VitaLockGuard fileLock(imageFileMutex_);
+                const std::string staged = jpgPath + ".tmp";
+                const SceUID outFd = sceIoOpen(staged.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+                if (outFd >= 0) {
+                    const int written = sceIoWrite(outFd, encodedJpg.data(), static_cast<SceSize>(encodedJpg.size()));
+                    const int closed = sceIoClose(outFd);
+                    if (written == static_cast<int>(encodedJpg.size()) && closed >= 0 &&
+                        replaceVitaFile(staged, jpgPath)) {
+                        VitaLockGuard lock(queueMutex_);
+                        diskCachedKeys_.insert(skey);
+                        indexDirty_ = true;
+                        triggerSave = ++indexUnsavedCount_ >= 100;
+                    } else {
+                        sceIoRemove(staged.c_str());
+                    }
                 }
             }
+            if (triggerSave) saveDiskCacheIndexUnlocked();
         }
     }
 

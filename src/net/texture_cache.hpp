@@ -91,6 +91,10 @@ public:
     // low-priority background disk pre-caching so 60 FPS scrolling & input have 0% I/O contention.
     void notifyUserInteraction();
 
+    // While a game hub is open, only its own textures may start loading.
+    void setForegroundTextures(std::unordered_set<std::string> keys);
+    void addForegroundTexture(const std::string& key);
+
     // Must be called on the main VitaGL thread every frame (uploads up to maxPerFrame textures & enforces LRU)
     void processUploads(int maxPerFrame = 1);
 
@@ -113,6 +117,15 @@ private:
         Color domSecondary;
     };
 
+    struct TransferContext {
+        const TextureCache* cache;
+        unsigned foregroundGeneration = 0;
+
+        bool interrupted() const {
+            return foregroundGeneration != cache->foregroundGeneration_.load();
+        }
+    };
+
     struct WorkerContext {
         TextureCache* self = nullptr;
         int workerIndex = 0;
@@ -123,12 +136,13 @@ private:
     static void curlShareUnlockCb(CURL* handle, curl_lock_data data, void* userptr);
 
     void workerLoop(int workerIndex);
-    bool loadFromCacheOrDownload(CURL* curlHandle, const DownloadJob& job, ReadyImage& out, bool diskOnly = false);
+    bool loadFromCacheOrDownload(CURL* curlHandle, const DownloadJob& job, ReadyImage& out, bool diskOnly, const TransferContext& transfer);
     bool downloadToBuffer(CURL* curlHandle, const std::string& url, std::vector<uint8_t>& outBytes);
     void scanExistingDiskCache();
     bool loadDiskCacheIndex();
     void saveDiskCacheIndexUnlocked();
     bool isUserInteractingRecently() const;
+    bool canRetryTexture(const std::string& key);
 
     GLuint uploadRgbaToGpu(const std::string& key, int w, int h, const uint8_t* rgba,
                            Color domPrimary, Color domSecondary);
@@ -143,7 +157,7 @@ private:
     std::unordered_map<std::string, CachedTexture> textures_;
     std::unordered_set<std::string> pendingHigh_;
     std::unordered_set<std::string> pendingPrefetch_;
-    std::unordered_set<std::string> failedKeys_;
+    std::unordered_map<std::string, uint64_t> retryAfterFrame_;
 
     // Compact secondary RAM RGBA cache (move-only, 2 MB cap)
     std::unordered_map<std::string, RamCachedRgba> ramRgbaCache_;
@@ -151,8 +165,12 @@ private:
 
     // Serializes transient stbi_load_from_memory decode peaks across the 3 network workers
     VitaMutex decodeMutex_;
+    VitaMutex imageFileMutex_;
+    VitaMutex indexFileMutex_;
 
     mutable VitaMutex queueMutex_;
+    std::unordered_set<std::string> foregroundTextures_;
+    std::atomic<unsigned> foregroundGeneration_{0};
     std::deque<DownloadJob> highPriorityQueue_;
     std::deque<DownloadJob> prefetchQueue_;
     std::deque<DownloadJob> bgCatalogQueue_;

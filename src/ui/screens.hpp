@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include "input/touch_controller.hpp"
 #include "net/catalog_manager.hpp"
 #include "net/reviews_manager.hpp"
@@ -58,6 +60,7 @@ public:
                SelfUpdater& updater);
 
     void init();
+    void shutdownWorkers();
     void update(float dt, const InputState& input);
     void render();
 
@@ -80,7 +83,8 @@ private:
     enum class ImeMode : int {
         Search = 0,
         ReviewComment = 1,
-        Nickname = 2
+        Nickname = 2,
+        ReportSteps = 3
     };
 
     enum class SortMode : int {
@@ -93,16 +97,21 @@ private:
 
     static constexpr int kHomeRowCount = 6;
     static constexpr int kPlatformCardCount = 4;
-    static constexpr int kGenreCardCount = 6;
+    static constexpr int kGenreCardCount = 16;
 
     void refreshRowsFromCatalog();
-    void rebuildGridForActiveTab();
+    static constexpr int kPortsChipCount = 3;
+    bool isPortsTab() const;
+    void applyGridFilter(int index);
+    void rebuildGridForActiveTab(bool keepPage = false);
+    void rebuildSearchResults(bool keepPage = false);
+    bool changeCatalogPage(bool search, bool forward);
+    CatalogPage catalogPageQuery(size_t offset) const;
     void syncInstalledFlags();
     void refreshActiveConfigPlugins();
     void tryStartDownload(const CatalogEntry& entry, DownloadMode mode, bool inHub);
     void installMissingRequiredPluginsForHub();
     void cycleSortMode();
-    void applySortToList(std::vector<CatalogEntry>& list) const;
     const char* sortModeLabel() const;
     void triggerDownloadCtaAnimation(const std::string& gameId, bool inHub);
     void prefetchNearbyCovers();
@@ -152,12 +161,19 @@ private:
     void renderReportErrorModal();
     void renderDownloadErrorModal();
     void openReportModalForEntry(const CatalogEntry& entry, const std::string& preDetail = "");
-    void submitErrorReportAsync(const BgdlManager::DownloadFailureInfo& payload);
+    void reviewPublicReport(const BgdlManager::DownloadFailureInfo& payload);
+    void submitErrorReportAsync();
+    void pollErrorReport();
     void renderStorageOverlay();
     void renderVariantSelectorModal();
     void renderFooterBar();
     void renderHomeBrowseView(float dt);
     void renderGridTabView(float dt);
+    void renderGenreRow(float y, float& scrollX, int selected, int focused, UiRect* hits);
+    void revealGenre(float& scrollX, int index);
+    void renderCatalogCategoryCard(const UiRect& rect, const char* label, const char* subtitle,
+                                   uint32_t color, uint32_t background, uint32_t accent,
+                                   bool selected, bool focused);
     void renderGameHubView(float dt);
     void renderSearchOverlay();
     void renderFavoritesOverlay();
@@ -195,13 +211,17 @@ private:
 
     // Grid views (Ports / Emulators / Utilities / Explore)
     int portsSubFilter_ = 0;       // 0=All, 1=Ports, 2=Homebrew
-    int emuSubFilter_ = 0;         // 0=Emulators, 1=All ROMs, 2=GBA, 3=SNES, 4=NES, 5=N64, 6=PSP/PS1
+    int portsGenreIdx_ = -1;
+    int portsGenreFocusIdx_ = 0;
+    float portsGenreScrollX_ = 0.0f;
+    float exploreGenreScrollX_ = 0.0f;
+    int emuSubFilter_ = 0;         // Index into the emulator system filters
     int utilitiesSubFilter_ = 0;   // 0=All, 1=Utilities, 2=Plugins, 3=taiHEN Manager, 4=Backups
     int explorePlatformIdx_ = -1;  // -1=All, 0=PS Vita, 1=PSP, 2=PS1, 3=Ports
     int exploreGenreIdx_ = -1;     // -1=All, 0=Action, 1=Racing, 2=RPG, 3=Platformer, 4=Indie, 5=Adventure
     int exploreFocusZone_ = 0;     // 0=Platforms row, 1=Genres row, 2=Sort pill, 3=Results grid
     int explorePlatFocusIdx_ = 0;  // 0..3
-    int exploreGenreFocusIdx_ = 0; // 0..5
+    int exploreGenreFocusIdx_ = 0;
     int gridFocusIdx_ = 0;
     float gridScrollY_ = 0.0f;
     SortMode sortMode_ = SortMode::Latest;
@@ -211,11 +231,16 @@ private:
     UiRect sortPillRect_;
     UiRect searchSortPillRect_;
     std::vector<CatalogEntry> gridItems_;
+    size_t gridPageOffset_ = 0;
+    size_t gridTotal_ = 0;
+    UiRect catalogPrevRect_;
+    UiRect catalogNextRect_;
 
     // Top-bar Options popover (••• / SELECT), Storage Manager & Credits modal
     bool topOptionsOpen_ = false;
     int topOptionsIdx_ = 0;
-    UiRect topOptionsItemRects_[10];
+    static constexpr int kTopOptionsCount = 11;
+    UiRect topOptionsItemRects_[kTopOptionsCount];
     bool notifiedAppUpdate_ = false;
     bool creditsModalOpen_ = false;
     UiRect creditsCloseRect_;
@@ -302,6 +327,16 @@ private:
 
     bool reportModalOpen_ = false;
     int reportModalIdx_ = 0;
+    bool reportConfirming_ = false;
+    int reportFocus_ = 0;
+    std::string reportSteps_;
+    std::string reportCode_;
+    std::string reportState_;
+    int reportProgress_ = -1;
+    SceUID reportThreadId_ = -1;
+    std::atomic<int> reportResult_{0};
+    UiRect reportStepsRect_;
+    UiRect reportSendRect_;
     BgdlManager::DownloadFailureInfo reportDraft_;
     UiRect reportOptionRects_[5];
     UiRect reportCloseRect_;
@@ -310,6 +345,8 @@ private:
     std::unordered_set<std::string> activeConfigPlugins_;
     UiRect hubInstallReqPluginRect_;
     bool hubHasMissingInstallablePlugin_ = false;
+    std::string hubFirstMissingPlugin_;
+    void refreshHubPluginRequirement();
 
     // Immediate non-blocking CTA animation (70ms contraction 1.0->0.90 + 150ms bounce 0.90->1.03->1.0)
     float ctaAnimTimer_ = -1.0f;
@@ -328,6 +365,8 @@ private:
     bool searchOpen_ = false;
     std::string searchQuery_;
     std::vector<CatalogEntry> searchResults_;
+    size_t searchPageOffset_ = 0;
+    size_t searchTotal_ = 0;
     int searchFocusIdx_ = 0;
     float searchScrollY_ = 0.0f;
     bool imeActive_ = false;
@@ -345,7 +384,6 @@ private:
     UiRect hubTrailerRect_;
     UiRect hubReviewsRect_;
     bool reviewsModalOpen_ = false;
-    bool reviewsOnlyMyLang_ = false;
     int reviewDraftStars_ = 5;
     std::string reviewDraftComment_;
     UiRect reviewStarRects_[5];
@@ -417,7 +455,7 @@ private:
     UiRect topOptionsRect_;
     UiRect heroCtaRect_;
     UiRect heroMoreRect_;
-    UiRect gridChipRects_[7];
+    UiRect gridChipRects_[kPortsChipCount + kGenreCardCount];
     int gridChipCount_ = 0;
     UiRect platformCardRects_[kPlatformCardCount];
     UiRect genreCardRects_[kGenreCardCount];

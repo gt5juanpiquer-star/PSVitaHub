@@ -64,8 +64,9 @@ bool httpGetSmallJson(const std::string& url, std::string& outBody, std::atomic<
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 4L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeoutSec);
@@ -113,10 +114,13 @@ bool isValidYtId11(const std::string& id) {
 } // namespace
 
 VideoTrailerPlayer::~VideoTrailerPlayer() {
+    shutdown();
+}
+
+void VideoTrailerPlayer::shutdown() {
     urlPrefetchStop_ = true;
     if (urlPrefetchThread_ >= 0) {
-        SceUInt timeout = 2 * 1000 * 1000;
-        sceKernelWaitThreadEnd(urlPrefetchThread_, nullptr, &timeout);
+        sceKernelWaitThreadEnd(urlPrefetchThread_, nullptr, nullptr);
         sceKernelDeleteThread(urlPrefetchThread_);
         urlPrefetchThread_ = -1;
     }
@@ -206,8 +210,7 @@ void VideoTrailerPlayer::prefetchForGame(const std::string& cacheKey,
     // Cancel any previous in-flight URL prefetch for another game
     urlPrefetchStop_ = true;
     if (urlPrefetchThread_ >= 0) {
-        SceUInt timeout = 1500 * 1000;
-        sceKernelWaitThreadEnd(urlPrefetchThread_, nullptr, &timeout);
+        sceKernelWaitThreadEnd(urlPrefetchThread_, nullptr, nullptr);
         sceKernelDeleteThread(urlPrefetchThread_);
         urlPrefetchThread_ = -1;
     }
@@ -235,27 +238,42 @@ void VideoTrailerPlayer::prefetchForGame(const std::string& cacheKey,
     }
 }
 
-void VideoTrailerPlayer::stop() {
+void VideoTrailerPlayer::requestStop() {
     stopRequested_ = true;
     audioEnabled_ = false;
+    stopCleanupPending_ = workerThread_ >= 0 || audioThread_ >= 0 || prefetchThread_ >= 0;
+}
+
+void VideoTrailerPlayer::finishStopIfReady() {
+    if (!stopCleanupPending_) return;
+    for (SceUID thread : {workerThread_, audioThread_, prefetchThread_}) {
+        if (thread < 0) continue;
+        SceUInt timeout = 0;
+        const int result = sceKernelWaitThreadEnd(thread, nullptr, &timeout);
+        if (result < 0 && static_cast<uint32_t>(result) != 0x80028021u) return;
+    }
+    stop();
+    releaseGlTexture();
+}
+
+void VideoTrailerPlayer::stop() {
+    requestStop();
+    stopCleanupPending_ = false;
 
     if (workerThread_ >= 0) {
-        SceUInt timeout = 4 * 1000 * 1000;
-        sceKernelWaitThreadEnd(workerThread_, nullptr, &timeout);
+        sceKernelWaitThreadEnd(workerThread_, nullptr, nullptr);
         sceKernelDeleteThread(workerThread_);
         workerThread_ = -1;
     }
 
     if (audioThread_ >= 0) {
-        SceUInt timeout = 2 * 1000 * 1000;
-        sceKernelWaitThreadEnd(audioThread_, nullptr, &timeout);
+        sceKernelWaitThreadEnd(audioThread_, nullptr, nullptr);
         sceKernelDeleteThread(audioThread_);
         audioThread_ = -1;
     }
 
     if (prefetchThread_ >= 0) {
-        SceUInt timeout = 2 * 1000 * 1000;
-        sceKernelWaitThreadEnd(prefetchThread_, nullptr, &timeout);
+        sceKernelWaitThreadEnd(prefetchThread_, nullptr, nullptr);
         sceKernelDeleteThread(prefetchThread_);
         prefetchThread_ = -1;
     }
@@ -668,11 +686,15 @@ int VideoTrailerPlayer::avFileOpen(void* p, const char* /*filename*/) {
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 8L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curlProgressAbortCb);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &self->stopRequested_);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, hdrCb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &pctx);
@@ -892,8 +914,9 @@ void VideoTrailerPlayer::runPrefetchLoop() {
         curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 131072L);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 6L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
@@ -1684,8 +1707,9 @@ void VideoTrailerPlayer::runWorker() {
                 curl_easy_setopt(curl, CURLOPT_URL, ytUrl.c_str());
                 curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
                 curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+                curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
                 curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
                 curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
                 curl_easy_setopt(curl, CURLOPT_TIMEOUT, 7L);
@@ -1779,8 +1803,9 @@ void VideoTrailerPlayer::runAudioLoop() {
     curl_easy_setopt(curl, CURLOPT_RANGE, "0-0");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 6L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);
@@ -1855,8 +1880,9 @@ void VideoTrailerPlayer::runAudioLoop() {
             curl_easy_setopt(curl, CURLOPT_URL, effUrl.c_str());
             curl_easy_setopt(curl, CURLOPT_RANGE, rbuf);
             curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+            curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:assets/certs/roots.pem");
+            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
             curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
             curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
             curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
